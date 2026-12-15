@@ -1,0 +1,47 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & linter caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# PyTensor / Numba / Scientific caches
+.pytensor/
+.pytensor_cache/
+.numba_cache/
+*.nc
+
+# Streamlit secrets & local config
+.streamlit/secrets.toml
+
+# Exported study artifacts (keep sample_data/*.csv tracked)
+MT-*_DoE_Workbook.xlsx
+MT-*_RunSheet.csv
+MT-*_Protocol.md
+MT-*_Plan.json
+MT-*_Evaluation_Report.md
+MT-*_Evaluation_Summary.json
+MT-*_Observed_Data.csv
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,663 @@
+"""Three-Way Method Transfer Evaluator powered by PyMC (NUTS) and ArviZ.
+
+ARCHITECTURAL ROLE (Step 2 Three-Way Engine — PyMC 6.5+ & ArviZ 1.3+, no Streamlit):
+- Implements `MethodTransferEvaluator` for `transfer_type == "three_way"` plus
+  `run_prior_sensitivity_analysis()` for 3-regime prior robustness checks.
+- Reuses `_clean_evaluation_df` and `_compute_site_summaries` from `src/evaluation/tost.py`
+  to guarantee identical input filtering and site summary statistics across 2-way and 3-way.
+
+CRITICAL RUNTIME & STATISTICAL INVARIANTS (DO NOT VIOLATE):
+1. `PYTENSOR_FLAGS` MUST be configured BEFORE `import pymc` so PyTensor writes its compile
+   cache to a writable temp directory rather than `~/.pytensor` (which fails in sandboxes/CI).
+2. `pm.sample` uses `cores=1` and `compile_kwargs={"mode": "NUMBA"}`:
+   - `cores=1` prevents macOS `multiprocessing` fork deadlocks inside Streamlit worker threads.
+   - `mode="NUMBA"` eliminates C-compiler toolchain requirements while sampling in seconds.
+3. Non-centered parameterizations (`u = sd * z`, `z ~ N(0, 1)`) are mandatory for `item`,
+   `site_item`, and `run` random effects to avoid Neal's funnel divergences in small studies.
+4. Within-site SD priors (`run_sd`, `rep_sd`, `site_by_item_sd`) are scaled by `within_sd`
+   (after centering by site×item), NOT total `y_sd`, so large lot-to-lot spread does not
+   over-inflate within-site Half-t_3 priors.
+5. ArviZ 1.3+ API: Always pass `ci_prob=... / ci_kind="hdi"` to `az.summary` and `prob=...`
+   to `az.hdi` (legacy `hdi_prob=` was removed in ArviZ 1.x).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+# Ensure PyTensor uses a writable cache directory before importing PyMC
+if "PYTENSOR_FLAGS" not in os.environ:
+    _cache_dir = Path(tempfile.gettempdir()) / "method_transfer_pytensor_cache"
+    _cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["PYTENSOR_FLAGS"] = f"base_compiledir={_cache_dir}"
+
+import arviz as az
+import numpy as np
+import pandas as pd
+import pymc as pm
+
+from src.evaluation.interface import (
+    ComparisonOutcome,
+    EvaluationResult,
+    MethodTransferEvaluator,
+)
+from src.evaluation.tost import (
+    _clean_evaluation_df,
+    _compute_site_summaries,
+)
+from src.models import TransferPlan
+
+# Keep PyMC logger tidy inside Streamlit
+logging.getLogger("pymc").setLevel(logging.WARNING)
+logging.getLogger("pytensor").setLevel(logging.WARNING)
+
+
+def _extract_scalar_stat(dataset: Any, var_name: str) -> float:
+    return float(np.asarray(dataset[var_name].values).reshape(-1)[0])
+
+
+def _compute_ppc_summary(
+    y_obs: np.ndarray,
+    y_rep_flat: np.ndarray,
+    site_names: list[str],
+    site_masks: list[np.ndarray],
+    seed: int = 42,
+) -> tuple[dict[str, Any], list[str]]:
+    """Summarize posterior predictive draws (shape: S x N) against observed data."""
+    n_draws_total = y_rep_flat.shape[0]
+    rng = np.random.default_rng(seed + 77)
+    n_keep = min(25, n_draws_total)
+    sample_idx = rng.choice(n_draws_total, size=n_keep, replace=False)
+
+    # Pointwise 90% posterior predictive interval empirical coverage
+    q05_obs = np.quantile(y_rep_flat, 0.05, axis=0)
+    q95_obs = np.quantile(y_rep_flat, 0.95, axis=0)
+    coverage_90 = float(np.mean((y_obs >= q05_obs) & (y_obs <= q95_obs)))
+
+    site_stats: list[dict[str, Any]] = []
+    ppc_warnings: list[str] = []
+    for s_name, mask in zip(site_names, site_masks):
+        y_s_obs = y_obs[mask]
+        y_s_rep = y_rep_flat[:, mask]  # (S, N_s)
+
+        obs_mean = float(np.mean(y_s_obs))
+        obs_sd = float(np.std(y_s_obs, ddof=1)) if len(y_s_obs) > 1 else 0.0
+
+        rep_means = y_s_rep.mean(axis=1)
+        rep_sds = y_s_rep.std(axis=1, ddof=1) if y_s_rep.shape[1] > 1 else np.zeros(n_draws_total)
+
+        # Bayesian posterior predictive p-values: P(T(y_rep) >= T(y_obs) | y_obs).
+        # Values near 0.5 indicate well-calibrated model fit; values < 0.02 or > 0.98 flag misfit.
+        mean_pval = float(np.mean(rep_means >= obs_mean))
+        sd_pval = float(np.mean(rep_sds >= obs_sd))
+
+        site_stats.append(
+            {
+                "site": s_name,
+                "obs_mean": obs_mean,
+                "ppc_mean_q05": float(np.quantile(rep_means, 0.05)),
+                "ppc_mean_median": float(np.median(rep_means)),
+                "ppc_mean_q95": float(np.quantile(rep_means, 0.95)),
+                "ppc_mean_pval": mean_pval,
+                "obs_sd": obs_sd,
+                "ppc_sd_q05": float(np.quantile(rep_sds, 0.05)),
+                "ppc_sd_median": float(np.median(rep_sds)),
+                "ppc_sd_q95": float(np.quantile(rep_sds, 0.95)),
+                "ppc_sd_pval": sd_pval,
+            }
+        )
+        if sd_pval < 0.02 or sd_pval > 0.98:
+            ppc_warnings.append(
+                f"PPC check ({s_name}): extreme Bayesian predictive p-value for site SD (p = {sd_pval:.3f}). "
+                "Inspect residuals or consider switching residual variance / Student-t likelihood settings."
+            )
+
+    summary = {
+        "y_obs": y_obs.tolist(),
+        "y_rep_sample_draws": y_rep_flat[sample_idx].tolist(),
+        "coverage_90": coverage_90,
+        "site_stats": site_stats,
+    }
+    return summary, ppc_warnings
+
+
+def _fit_three_way_pymc_lmm(
+    df: pd.DataFrame,
+    site_names: list[str],
+    pairing: str,
+    prior_bias_sd: float,
+    sd_prior_scale_multiplier: float = 2.5,
+    pooled_residual_variance: bool = False,
+    n_chains: int = 4,
+    n_warmup: int = 800,
+    n_draws: int = 1000,
+    target_accept: float = 0.92,
+    robust_likelihood: bool = False,
+    run_ppc: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build and sample the 3-way hierarchical LMM with PyMC NUTS (NUMBA backend)."""
+    y = df["_y"].to_numpy(dtype=float)
+    n = len(y)
+    site_a, site_b, site_c = site_names[0], site_names[1], site_names[2]
+    site_arr = df["site"].to_numpy()
+    site_idx = np.where(site_arr == site_a, 0, np.where(site_arr == site_b, 1, 2)).astype(int)
+    site_masks = [site_idx == s for s in range(3)]
+    site_counts = [int(m.sum()) for m in site_masks]
+
+    is_b = (site_idx == 1).astype(float)
+    is_c = (site_idx == 2).astype(float)
+
+    y_mean = float(np.mean(y))
+    y_sd = max(float(np.std(y, ddof=1)), 1e-4)
+    if df["item_id"].nunique() >= 2:
+        si_centered = y - df.groupby(["site", "item_id"])["_y"].transform("mean").to_numpy(dtype=float)
+        if np.any(np.abs(si_centered) > 1e-12):
+            within_sd = max(float(np.std(si_centered, ddof=1)), 1e-4)
+        else:
+            item_centered = y - df.groupby("item_id")["_y"].transform("mean").to_numpy(dtype=float)
+            within_sd = max(float(np.std(item_centered, ddof=1)), 1e-4)
+    else:
+        within_sd = y_sd
+
+    item_prior_scale = sd_prior_scale_multiplier * y_sd
+    within_prior_scale = sd_prior_scale_multiplier * max(within_sd, 0.1 * y_sd)
+
+    coords: dict[str, Any] = {"site": site_names, "obs_id": np.arange(n)}
+    model_notes: list[str] = []
+
+    item_codes, unique_items = pd.factorize(df["item_id"], sort=True)
+    has_item_re = len(unique_items) >= 2 and n > len(unique_items) + 2
+    if has_item_re:
+        coords["item"] = unique_items.tolist()
+
+    item_site_counts = df.groupby("item_id")["site"].nunique()
+    shared_items = item_site_counts[item_site_counts >= 2].index.tolist()
+    si_codes, unique_si = pd.factorize(df["site"] + "__" + df["item_id"], sort=True)
+    has_si_re = pairing == "paired" and len(shared_items) >= 2 and n > len(unique_si) + 2
+    if has_si_re:
+        coords["site_item"] = unique_si.tolist()
+
+    site_tags = ["ref", "rec1", "rec2"]
+    run_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
+    for s_i, (s_name, tag) in enumerate(zip(site_names, site_tags)):
+        mask = site_masks[s_i]
+        runs_s = df.loc[mask, "run_id"].to_numpy()
+        unique_runs_s = np.unique(runs_s)
+        if len(unique_runs_s) >= 2 and site_counts[s_i] > len(unique_runs_s):
+            run_map = {r: idx for idx, r in enumerate(unique_runs_s)}
+            run_idx_full = np.zeros(n, dtype=int)
+            run_idx_full[mask] = [run_map[r] for r in runs_s]
+            coord_name = f"run_{tag}"
+            coords[coord_name] = [str(r) for r in unique_runs_s]
+            run_info[s_i] = {
+                "tag": tag,
+                "coord": coord_name,
+                "idx": run_idx_full,
+                "mask_f": mask.astype(float),
+                "var_name": f"run_sd_{tag}",
+                "display_name": f"run_sd ({s_name})",
+            }
+        elif len(unique_runs_s) == 1:
+            model_notes.append(
+                f"{s_name} has only 1 distinct run_id; between-run SD is confounded with within-site residual SD."
+            )
+
+    vc_var_names: list[tuple[str, str]] = []
+
+    with pm.Model(coords=coords) as model:
+        # Hierarchical LMM mean structure:
+        #   y_n = mu_ref + delta_BA*I(B) + delta_CA*I(C) + u_item[i] + w_si[s,i] + v_run[s,j] + eps_n
+        # Fixed effects: weakly informative intercept; contrasts delta_BA, delta_CA ~ N(0, tau_prior^2)
+        # matching Step 1 planning, with indirect contrast delta_CB = delta_CA - delta_BA.
+        mu_ref = pm.Normal("mu_ref", mu=y_mean, sigma=10.0 * y_sd)
+        delta_BA = pm.Normal("delta_BA", mu=0.0, sigma=prior_bias_sd)
+        delta_CA = pm.Normal("delta_CA", mu=0.0, sigma=prior_bias_sd)
+        pm.Deterministic("delta_CB", delta_CA - delta_BA)
+
+        mu_lin = mu_ref + delta_BA * is_b + delta_CA * is_c
+
+        # Across-item random effect — non-centered: u_item = sigma_item * z_item, z ~ N(0, I),
+        # sigma_item ~ Half-StudentT(nu=3, sigma=A_item) (Gelman, 2006; Papaspiliopoulos et al., 2007).
+        if has_item_re:
+            item_sd = pm.HalfStudentT("item_sd", nu=3, sigma=item_prior_scale)
+            z_item = pm.Normal("z_item", mu=0.0, sigma=1.0, dims="item")
+            mu_lin = mu_lin + (item_sd * z_item)[item_codes]
+            vc_var_names.append(("item_sd", "item_sd"))
+
+        # Site x Item interaction random effect — non-centered, scaled by within-site SD
+        if has_si_re:
+            si_sd = pm.HalfStudentT("site_by_item_sd", nu=3, sigma=within_prior_scale)
+            z_si = pm.Normal("z_si", mu=0.0, sigma=1.0, dims="site_item")
+            mu_lin = mu_lin + (si_sd * z_si)[si_codes]
+            vc_var_names.append(("site_by_item_sd", "site_by_item_sd"))
+
+        # Between-run random effects per site — non-centered, masked to each site's rows
+        run_sd_vars: dict[int, Any] = {}
+        for s_i in range(3):
+            r_meta = run_info[s_i]
+            if r_meta is not None:
+                r_sd = pm.HalfStudentT(r_meta["var_name"], nu=3, sigma=within_prior_scale)
+                z_run = pm.Normal(f"z_{r_meta['var_name']}", mu=0.0, sigma=1.0, dims=r_meta["coord"])
+                mu_lin = mu_lin + r_meta["mask_f"] * (r_sd * z_run)[r_meta["idx"]]
+                run_sd_vars[s_i] = r_sd
+                vc_var_names.append((r_meta["var_name"], r_meta["display_name"]))
+
+        pm.Deterministic("mu_fitted", mu_lin, dims="obs_id")
+
+        # Residual SD: pooled (homoscedastic) OR per-site (heteroscedastic), Half-StudentT(nu=3)
+        if pooled_residual_variance:
+            rep_sd_scalar = pm.HalfStudentT("rep_sd_pooled", nu=3, sigma=within_prior_scale)
+            obs_sigma = rep_sd_scalar
+            rep_sd_by_site = [rep_sd_scalar, rep_sd_scalar, rep_sd_scalar]
+            model_notes.append("Fitted with pooled (homoscedastic) residual SD across all three sites.")
+        else:
+            rep_sd_vec = pm.HalfStudentT("rep_sd", nu=3, sigma=within_prior_scale, dims="site")
+            obs_sigma = rep_sd_vec[site_idx]
+            rep_sd_by_site = [rep_sd_vec[0], rep_sd_vec[1], rep_sd_vec[2]]
+
+        # Site intermediate precision: sigma_IP,s = sqrt(sigma_run,s^2 + sigma_rep,s^2)
+        # Precision ratios sd_ratio_BA = sigma_IP,B / sigma_IP,A and sd_ratio_CA = sigma_IP,C / sigma_IP,A
+        ip_sd_vars = []
+        for s_i, (s_name, tag) in enumerate(zip(site_names, site_tags)):
+            if s_i in run_sd_vars:
+                ip_s = pm.Deterministic(
+                    f"ip_sd_{tag}",
+                    pm.math.sqrt(run_sd_vars[s_i] ** 2 + rep_sd_by_site[s_i] ** 2),
+                )
+            else:
+                ip_s = pm.Deterministic(f"ip_sd_{tag}", rep_sd_by_site[s_i])
+            ip_sd_vars.append(ip_s)
+
+        pm.Deterministic("sd_ratio_BA", ip_sd_vars[1] / ip_sd_vars[0])
+        pm.Deterministic("sd_ratio_CA", ip_sd_vars[2] / ip_sd_vars[0])
+
+        # Likelihood: Normal OR robust Student-t with Kruschke (2013) shifted-Exponential prior
+        # (nu - 1) ~ Exp(1/29) => E[nu] = 30 (near-Normal when clean, heavy tails when outliers exist).
+        if robust_likelihood:
+            nu_raw = pm.Exponential("nu_obs_minus_1", lam=1.0 / 29.0)
+            nu_obs = pm.Deterministic("nu_obs", nu_raw + 1.0)
+            pm.StudentT("y_obs", nu=nu_obs, mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
+            model_notes.append("Used robust Student-t likelihood (outlier-resistant).")
+        else:
+            pm.Normal("y_obs", mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
+
+        idata = pm.sample(
+            draws=n_draws,
+            tune=n_warmup,
+            chains=n_chains,
+            cores=1,
+            target_accept=target_accept,
+            random_seed=seed,
+            progressbar=False,
+            compute_convergence_checks=False,
+            compile_kwargs={"mode": "NUMBA"},
+        )
+
+        ppc_summary: dict[str, Any] | None = None
+        ppc_warnings: list[str] = []
+        if run_ppc:
+            ppc_idata = pm.sample_posterior_predictive(
+                idata,
+                var_names=["y_obs"],
+                random_seed=seed + 17,
+                progressbar=False,
+            )
+            y_rep_arr = np.asarray(ppc_idata.posterior_predictive["y_obs"].values, dtype=float)
+            y_rep_flat = y_rep_arr.reshape(-1, n)
+            ppc_summary, ppc_warnings = _compute_ppc_summary(
+                y_obs=y,
+                y_rep_flat=y_rep_flat,
+                site_names=site_names,
+                site_masks=site_masks,
+                seed=seed,
+            )
+
+    fitted_mean = np.asarray(idata.posterior["mu_fitted"].values).mean(axis=(0, 1))
+    residuals_mean = y - fitted_mean
+
+    return {
+        "idata": idata,
+        "vc_var_names": vc_var_names,
+        "site_tags": site_tags,
+        "pooled_residual_variance": pooled_residual_variance,
+        "fitted": fitted_mean,
+        "residuals": residuals_mean,
+        "ppc": ppc_summary,
+        "ppc_warnings": ppc_warnings,
+        "model_notes": model_notes,
+        "robust_likelihood": robust_likelihood,
+    }
+
+
+class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
+    """Evaluates a completed three-way method transfer using PyMC (NUTS) + ArviZ."""
+
+    REQUIRED_COLUMNS = ("site", "item_id", "run_id", "replicate", "observed_value")
+
+    def __init__(
+        self,
+        n_chains: int = 4,
+        n_warmup: int = 800,
+        n_draws: int = 1000,
+        target_accept: float = 0.92,
+        hdi_prob: float = 0.95,
+        robust_likelihood: bool = False,
+        pooled_residual_variance: bool = False,
+        sd_prior_scale_multiplier: float = 2.5,
+        bias_prior_scale_multiplier: float = 1.0,
+        run_ppc: bool = True,
+    ) -> None:
+        self.n_chains = n_chains
+        self.n_warmup = n_warmup
+        self.n_draws = n_draws
+        self.target_accept = target_accept
+        self.hdi_prob = hdi_prob
+        self.robust_likelihood = robust_likelihood
+        self.pooled_residual_variance = pooled_residual_variance
+        self.sd_prior_scale_multiplier = sd_prior_scale_multiplier
+        self.bias_prior_scale_multiplier = bias_prior_scale_multiplier
+        self.run_ppc = run_ppc
+
+    def validate_data(self, plan: TransferPlan, data: pd.DataFrame) -> list[str]:
+        errors: list[str] = []
+        missing = [c for c in self.REQUIRED_COLUMNS if c not in data.columns]
+        if missing:
+            errors.append(f"Missing required columns: {', '.join(missing)}")
+            return errors
+        if plan.transfer_type != "three_way":
+            errors.append("ThreeWayBayesianLMMEvaluator requires a 'three_way' TransferPlan.")
+            return errors
+
+        site_names = list(plan.sites.keys())[:3]
+        df_valid = data.copy()
+        df_valid["observed_value"] = pd.to_numeric(df_valid["observed_value"], errors="coerce")
+        df_valid = df_valid.dropna(subset=["observed_value"])
+        if df_valid.empty:
+            errors.append("No numeric values found in `observed_value`.")
+            return errors
+
+        if plan.criteria.scale == "relative_log" and (df_valid["observed_value"] <= 0).any():
+            errors.append("Relative / log scale requires all `observed_value` entries to be strictly > 0.")
+
+        present_lc = set(df_valid["site"].astype(str).str.strip().str.lower().unique())
+        for s in site_names:
+            if s.strip().lower() not in present_lc:
+                errors.append(f"Missing observations for planned site '{s}'.")
+            else:
+                cnt = int((df_valid["site"].astype(str).str.strip().str.lower() == s.strip().lower()).sum())
+                if cnt < 2:
+                    errors.append(f"Site '{s}' requires at least 2 valid observations (found {cnt}).")
+        return errors
+
+    def evaluate(self, plan: TransferPlan, data: pd.DataFrame) -> EvaluationResult:
+        errors = self.validate_data(plan, data)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        site_names = list(plan.sites.keys())[:3]
+        site_a, site_b, site_c = site_names[0], site_names[1], site_names[2]
+        df, warnings = _clean_evaluation_df(plan, data, site_names)
+        c = plan.criteria
+        eff_bias_prior = c.effective_prior_bias_sd() * self.bias_prior_scale_multiplier
+
+        fit = _fit_three_way_pymc_lmm(
+            df=df,
+            site_names=site_names,
+            pairing=plan.design.pairing,
+            prior_bias_sd=eff_bias_prior,
+            sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
+            pooled_residual_variance=self.pooled_residual_variance,
+            n_chains=self.n_chains,
+            n_warmup=self.n_warmup,
+            n_draws=self.n_draws,
+            target_accept=self.target_accept,
+            robust_likelihood=self.robust_likelihood,
+            run_ppc=self.run_ppc,
+            seed=c.random_seed,
+        )
+        warnings.extend(fit["model_notes"])
+        warnings.extend(fit["ppc_warnings"])
+        if self.pooled_residual_variance and c.include_precision_check:
+            warnings.append(
+                "Note: Pooled residual SD constrains within-run repeatability to be equal across sites; "
+                "use heteroscedastic residuals for an unconstrained precision ratio check."
+            )
+
+        idata = fit["idata"]
+        n_divergences = int(np.asarray(idata.sample_stats["diverging"].values).sum())
+        if n_divergences > 0:
+            warnings.append(
+                f"NUTS reported {n_divergences} divergent transition(s). "
+                "Consider increasing `target_accept` (e.g. 0.95–0.98) or tune iterations."
+            )
+
+        contrast_specs = [
+            (f"{site_b} vs {site_a}", "delta_BA", "sd_ratio_BA"),
+            (f"{site_c} vs {site_a}", "delta_CA", "sd_ratio_CA"),
+        ]
+        if c.three_way_mode == "all_pairwise":
+            contrast_specs.append((f"{site_c} vs {site_b}", "delta_CB", None))
+
+        contrast_var_names = [v for _, v, _ in contrast_specs]
+        rhat_ds = az.rhat(idata, var_names=contrast_var_names)
+        ess_bulk_ds = az.ess(idata, var_names=contrast_var_names, method="bulk")
+        ess_tail_ds = az.ess(idata, var_names=contrast_var_names, method="tail")
+
+        comparisons: list[ComparisonOutcome] = []
+        posterior_draws: dict[str, list[float]] = {}
+        posterior_chains_out: dict[str, list[list[float]]] = {}
+        max_rhat = 1.0
+        min_ess_bulk = float("inf")
+        min_ess_tail = float("inf")
+        prec_threshold = 1.0 - c.precision_alpha
+
+        for label, var_name, ratio_var in contrast_specs:
+            ch_arr = np.asarray(idata.posterior[var_name].values, dtype=float)
+            flat = ch_arr.reshape(-1)
+            mean_est = float(np.mean(flat))
+            sd_post = float(np.std(flat, ddof=1))
+
+            hdi_bounds = np.asarray(az.hdi(flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+            hdi_lo, hdi_hi = float(hdi_bounds[0]), float(hdi_bounds[1])
+
+            rope_prob = float(np.mean((flat > c.lower_margin) & (flat < c.upper_margin)))
+            passed_mean = bool(rope_prob >= c.rope_prob_threshold)
+
+            r_hat = _extract_scalar_stat(rhat_ds, var_name)
+            ess_b = _extract_scalar_stat(ess_bulk_ds, var_name)
+            ess_t = _extract_scalar_stat(ess_tail_ds, var_name)
+            max_rhat = max(max_rhat, r_hat)
+            min_ess_bulk = min(min_ess_bulk, ess_b)
+            min_ess_tail = min(min_ess_tail, ess_t)
+
+            sd_ratio_est: float | None = None
+            sd_ratio_ub: float | None = None
+            prec_prob: float | None = None
+            passed_prec: bool | None = None
+            if c.include_precision_check and ratio_var is not None:
+                ratio_draws = np.asarray(idata.posterior[ratio_var].values, dtype=float).reshape(-1)
+                sd_ratio_est = float(np.median(ratio_draws))
+                sd_ratio_ub = float(np.quantile(ratio_draws, 1.0 - c.precision_alpha))
+                prec_prob = float(np.mean(ratio_draws < c.max_sd_ratio))
+                passed_prec = bool(prec_prob >= prec_threshold)
+
+            comparisons.append(
+                ComparisonOutcome(
+                    comparison=label,
+                    estimate=mean_est,
+                    se_or_sd=sd_post,
+                    df=None,
+                    lower_bound=hdi_lo,
+                    upper_bound=hdi_hi,
+                    equivalence_lower=c.lower_margin,
+                    equivalence_upper=c.upper_margin,
+                    passed_mean=passed_mean,
+                    p_value_or_rope_prob=rope_prob,
+                    metric_label="P(δ in ROPE | data)",
+                    threshold=c.rope_prob_threshold,
+                    r_hat=r_hat,
+                    ess=ess_b,
+                    sd_ratio_estimate=sd_ratio_est,
+                    sd_ratio_upper_bound=sd_ratio_ub,
+                    precision_metric=prec_prob,
+                    max_sd_ratio=c.max_sd_ratio if (c.include_precision_check and ratio_var is not None) else None,
+                    passed_precision=passed_prec,
+                )
+            )
+            posterior_draws[label] = flat.tolist()
+            posterior_chains_out[label] = ch_arr.tolist()
+
+        if max_rhat > 1.05:
+            warnings.append(
+                f"MCMC convergence warning: max ArviZ R-hat = {max_rhat:.3f} (> 1.05). "
+                "Consider increasing tune/draws."
+            )
+        if min_ess_bulk < 400:
+            warnings.append(
+                f"Low effective sample size warning: min ArviZ Bulk ESS = {min_ess_bulk:.0f} (< 400)."
+            )
+
+        # Variance component posterior summaries via ArviZ HDI
+        vc_medians: dict[str, float] = {}
+        vc_hdis: dict[str, tuple[float, float]] = {}
+        for var_name, disp_name in fit["vc_var_names"]:
+            arr = np.asarray(idata.posterior[var_name].values, dtype=float).reshape(-1)
+            hdi_v = np.asarray(az.hdi(arr, prob=self.hdi_prob), dtype=float).reshape(-1)
+            vc_medians[disp_name] = float(np.median(arr))
+            vc_hdis[disp_name] = (float(hdi_v[0]), float(hdi_v[1]))
+
+        if self.pooled_residual_variance:
+            r_flat = np.asarray(idata.posterior["rep_sd_pooled"].values, dtype=float).reshape(-1)
+            r_hdi = np.asarray(az.hdi(r_flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+            vc_medians["rep_sd (pooled)"] = float(np.median(r_flat))
+            vc_hdis["rep_sd (pooled)"] = (float(r_hdi[0]), float(r_hdi[1]))
+            for s_name, tag in zip(site_names, fit["site_tags"]):
+                ip_flat = np.asarray(idata.posterior[f"ip_sd_{tag}"].values, dtype=float).reshape(-1)
+                ip_hdi = np.asarray(az.hdi(ip_flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+                vc_medians[f"IP_sd ({s_name})"] = float(np.median(ip_flat))
+                vc_hdis[f"IP_sd ({s_name})"] = (float(ip_hdi[0]), float(ip_hdi[1]))
+            rep_summary_var = "rep_sd_pooled"
+        else:
+            rep_all = np.asarray(idata.posterior["rep_sd"].values, dtype=float)
+            for s_i, (s_name, tag) in enumerate(zip(site_names, fit["site_tags"])):
+                r_flat = rep_all[:, :, s_i].reshape(-1)
+                r_hdi = np.asarray(az.hdi(r_flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+                vc_medians[f"rep_sd ({s_name})"] = float(np.median(r_flat))
+                vc_hdis[f"rep_sd ({s_name})"] = (float(r_hdi[0]), float(r_hdi[1]))
+
+                ip_flat = np.asarray(idata.posterior[f"ip_sd_{tag}"].values, dtype=float).reshape(-1)
+                ip_hdi = np.asarray(az.hdi(ip_flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+                vc_medians[f"IP_sd ({s_name})"] = float(np.median(ip_flat))
+                vc_hdis[f"IP_sd ({s_name})"] = (float(ip_hdi[0]), float(ip_hdi[1]))
+            rep_summary_var = "rep_sd"
+
+        # Official ArviZ summary table
+        summary_vars = list(contrast_var_names) + [v for v, _ in fit["vc_var_names"]] + [rep_summary_var]
+        if c.include_precision_check:
+            summary_vars.extend(["sd_ratio_BA", "sd_ratio_CA"])
+        if self.robust_likelihood:
+            summary_vars.append("nu_obs")
+        az_summary_df = az.summary(
+            idata,
+            var_names=summary_vars,
+            ci_prob=self.hdi_prob,
+            ci_kind="hdi",
+        ).reset_index()
+        az_summary_records = az_summary_df.to_dict(orient="records")
+
+        passed_mean_all = all(comp.passed_mean for comp in comparisons)
+        prec_checks = [comp.passed_precision for comp in comparisons if comp.passed_precision is not None]
+        passed_prec_all = all(prec_checks) if prec_checks else None
+        overall_pass = passed_mean_all and (passed_prec_all if passed_prec_all is not None else True)
+
+        return EvaluationResult(
+            plan_id=plan.plan_id,
+            method="Three-Way Bayesian LMM (PyMC + ArviZ)",
+            scale=c.scale,
+            overall_pass=overall_pass,
+            passed_mean_all=passed_mean_all,
+            passed_precision_all=passed_prec_all,
+            comparisons=comparisons,
+            site_summaries=_compute_site_summaries(df, site_names, c.scale),
+            variance_components=vc_medians,
+            variance_component_intervals=vc_hdis,
+            diagnostics={
+                "backend": f"PyMC {pm.__version__} (NUTS / NUMBA) + ArviZ {az.__version__}",
+                "likelihood": "Student-t (robust)" if self.robust_likelihood else "Normal",
+                "residual_variance_model": (
+                    "Pooled (homoscedastic)" if self.pooled_residual_variance else "Per-site (heteroscedastic)"
+                ),
+                "n_chains": self.n_chains,
+                "n_warmup": self.n_warmup,
+                "n_draws_per_chain": self.n_draws,
+                "total_posterior_draws": self.n_chains * self.n_draws,
+                "target_accept": self.target_accept,
+                "divergences": n_divergences,
+                "hdi_prob": f"{self.hdi_prob:.0%}",
+                "max_r_hat": max_rhat,
+                "min_ess": min_ess_bulk,
+                "min_ess_tail": min_ess_tail,
+                "n_observations": int(len(df)),
+                "prior_bias_sd": eff_bias_prior,
+                "sd_prior_scale_multiplier": self.sd_prior_scale_multiplier,
+                "arviz_summary": az_summary_records,
+                "ppc": fit["ppc"],
+            },
+            residuals=[float(v) for v in fit["residuals"]],
+            fitted_values=[float(v) for v in fit["fitted"]],
+            posterior_draws=posterior_draws,
+            posterior_chains=posterior_chains_out,
+            warnings=warnings,
+        )
+
+
+def run_prior_sensitivity_analysis(
+    plan: TransferPlan,
+    data: pd.DataFrame,
+    base_evaluator: ThreeWayBayesianLMMEvaluator,
+) -> pd.DataFrame:
+    """Compare Baseline, Wider (diffuse), and Tighter (skeptical) prior regimes on the same dataset."""
+    regimes = [
+        ("Baseline (Planned Prior)", 1.0, 2.5),
+        ("Wider / Diffuse (2.5× τ, 5× SD scale)", 2.5, 5.0),
+        ("Tighter / Skeptical (0.5× τ, 1.5× SD scale)", 0.5, 1.5),
+    ]
+    rows: list[dict[str, Any]] = []
+    # Use streamlined draws for fast interactive sensitivity check while keeping solid convergence
+    sens_chains = min(base_evaluator.n_chains, 2)
+    sens_warm = min(base_evaluator.n_warmup, 500)
+    sens_draws = min(base_evaluator.n_draws, 600)
+
+    for regime_label, bias_mult, sd_mult in regimes:
+        ev = ThreeWayBayesianLMMEvaluator(
+            n_chains=sens_chains,
+            n_warmup=sens_warm,
+            n_draws=sens_draws,
+            target_accept=base_evaluator.target_accept,
+            hdi_prob=base_evaluator.hdi_prob,
+            robust_likelihood=base_evaluator.robust_likelihood,
+            pooled_residual_variance=base_evaluator.pooled_residual_variance,
+            sd_prior_scale_multiplier=sd_mult,
+            bias_prior_scale_multiplier=bias_mult,
+            run_ppc=False,
+        )
+        res = ev.evaluate(plan, data)
+        for comp in res.comparisons:
+            rows.append(
+                {
+                    "Prior Regime": regime_label,
+                    "Comparison": comp.comparison,
+                    "Post Mean": comp.estimate,
+                    "HDI Lower": comp.lower_bound,
+                    "HDI Upper": comp.upper_bound,
+                    "P(δ ∈ ROPE)": comp.p_value_or_rope_prob,
+                    "R-hat": comp.r_hat,
+                    "Decision": "PASS" if comp.passed_mean else "FAIL",
+                }
+            )
+    return pd.DataFrame(rows)
