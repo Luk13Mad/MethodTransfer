@@ -77,23 +77,12 @@ def render_tab2_math_methods() -> None:
     with st.expander("📐 Statistical Methods: Power Analysis, GLS Variance & Assurance", expanded=False):
         st.markdown(
             r"""
-#### 1. Contrast Variance for Balanced, Unbalanced & Partially Paired Designs
-For site $s$ with $(I_s, R_s, K_s)$ items, runs, and replicates, define the within-item average variance $d_s$ and crossed-run variance $D_{\text{run}, s}$:
-- **Crossed runs** (each run measures all $I_s$ items):
-  $$d_s = \sigma_{\text{si}}^2 + \frac{\sigma_{\text{rep}, s}^2}{R_s K_s}, \qquad D_{\text{run}, s} = \frac{\sigma_{\text{run}, s}^2}{R_s}$$
+#### 1. Contrast Variance for Balanced Paired Designs
+All planned transfers are balanced and paired across sites with $(I, R, K)$ shared items, runs, and replicates ($N = IRK$ measurements per site). Because the same $I$ lots are measured at every site, across-item variance $\sigma_{\text{item}}^2$ cancels out identically in site mean contrasts $\hat{\delta} = \hat{\mu}_B - \hat{\mu}_A$:
+- **Crossed runs** (each run measures all $I$ items):
+  $$\text{Var}(\hat{\delta}) = \frac{2\sigma_{\text{si}}^2}{I} + \frac{\sigma_{\text{run}, A}^2 + \sigma_{\text{run}, B}^2}{R} + \frac{\sigma_{\text{rep}, A}^2 + \sigma_{\text{rep}, B}^2}{IRK}$$
 - **Nested runs** (independent runs per item):
-  $$d_s = \sigma_{\text{si}}^2 + \frac{\sigma_{\text{run}, s}^2}{R_s} + \frac{\sigma_{\text{rep}, s}^2}{R_s K_s}, \qquad D_{\text{run}, s} = 0$$
-
-Under Generalized Least Squares for linear mixed models (Laird & Ware, 1982; Searle et al., 1992), applying the Woodbury matrix identity gives the exact covariance of the GLS site mean estimates $\hat{\boldsymbol{\mu}}$:
-
-$$\text{Cov}(\hat{\boldsymbol{\mu}}) = \left(X^\top V_{\text{items}}^{-1} X\right)^{-1} + \text{diag}(D_{\text{run}})$$
-
-Special cases for comparing Site $B$ vs. Site $A$:
-- **Fully Paired ($I_A = I_B = I$):** Across-item SD $\sigma_{\text{item}}$ cancels completely:
-  $$\text{Var}(\hat{\delta}) = \frac{d_A + d_B}{I} + D_{\text{run}, A} + D_{\text{run}, B}$$
-- **Unpaired:** Independent items at each site include $\sigma_{\text{item}}^2$:
-  $$\text{Var}(\hat{\delta}) = \frac{\sigma_{\text{item}}^2 + d_A}{I_A} + \frac{\sigma_{\text{item}}^2 + d_B}{I_B} + D_{\text{run}, A} + D_{\text{run}, B}$$
-- **Partially Paired ($I_A \neq I_B$):** The $2\times 2$ (or $3\times 3$) GLS Fisher information matrix combines exact within-item precision from the shared lots with inverse-variance-weighted information from extra lots.
+  $$\text{Var}(\hat{\delta}) = \frac{2\sigma_{\text{si}}^2}{I} + \frac{\sigma_{\text{run}, A}^2 + \sigma_{\text{run}, B}^2}{IR} + \frac{\sigma_{\text{rep}, A}^2 + \sigma_{\text{rep}, B}^2}{IRK}$$
 
 #### 2. Two-Way TOST Exact Power (Owen's Q Quadrature)
 TOST (Schuirmann, 1987) declares equivalence at one-sided level $\alpha$ iff both $(\hat{\delta} - L)/\widehat{\text{SE}} > t_{1-\alpha,\nu}$ and $(U - \hat{\delta})/\widehat{\text{SE}} > t_{1-\alpha,\nu}$. Writing $W = \widehat{\text{SE}}/\text{SE} = \sqrt{\chi^2_\nu / \nu}$, exact TOST power follows the bivariate noncentral $t$ / Owen's $Q$ formulation (Owen, 1965; Phillips, 1990), evaluated here via 64-point Gauss–Legendre quadrature directly in $w$-space (eliminating the $x^{-1/2}$ singularity at $\nu < 2$):
@@ -111,7 +100,7 @@ Trial $m$ succeeds iff every required contrast $\mathbf{c}_k^\top \boldsymbol{\d
 
 $$P\!\left(L < \mathbf{c}_k^\top \boldsymbol{\delta} < U \mid \mathbf{y}_m\right) \ge p_{\text{ROPE}}$$
 
-For single-run designs ($R = 1$ with $\sigma_{\text{run}} > 0$), both planning and Tab 4 PyMC inject the historical $\text{Student-}t(\nu_{\text{run}}, 0, s_{\text{run}})$ single-run shift prior so intervals remain calibrated. Boundary false equivalence is checked across all worst-case null vertices (including $(U,0)$, $(L,0)$, $(0,U)$, $(0,L)$, and $(-U/2, +U/2)$ in All Pairwise mode).
+For single-run designs ($R = 1$ with $\sigma_{\text{run}} > 0$), both planning and Tab 4 PyMC inject the historical $\text{Student-}t(\nu_{\text{run}}, 0, s_{\text{run}})$ single-run shift prior so intervals remain calibrated. Boundary false equivalence is checked across all worst-case single-face null midpoints (including $(U, U/2)$ and $(L/2, L/2 + U)$ in All Pairwise mode, supporting asymmetric $[L, U]$).
 
 #### 4. Assurance (Predictive) Power
 Standard plug-in power treats historical SDs as known constants, overstating success probability when historical df $\nu_c$ is small. Following the Bayesian assurance framework (O'Hagan, Stevens & Campbell, 2005), true variances are drawn from their Scaled-Inverse-$\chi^2$ posterior:
@@ -184,7 +173,7 @@ def render_tab4_math_methods() -> None:
    - **Weakly Informative Half-$t_4$ SD Priors (Gelman, 2006) & Non-Centered Parameterization (Papaspiliopoulos, Roberts & Sköld, 2007; Betancourt & Girolami, 2015):**
      Non-centered parameterizations decouple random-effect scale and location to prevent Neal's funnel geometry and NUTS divergences in small hierarchical studies. For each identifiable group $g \in \{\text{item},\, \text{site}\times\text{item},\, \text{run}_s\}$:
      $$\sigma_g \sim \text{Half-}t_4(0, A_g), \qquad \mathbf{z}_g \sim \mathcal{N}(\mathbf{0}, I), \qquad \mathbf{u}_g = \sigma_g \mathbf{z}_g$$
-     where $A_{\text{item}} = 1.5 s_y$ and $A_{\text{within}} = 1.5 \max(s_{\text{within}}, 0.1 s_y)$. When a site has only 1 observed run ($R = 1$) while planned $\sigma_{\text{run}, s} > 0$, an analytical $\text{Student-}t(\nu_{\text{run}, s}, 0, s_{\text{run}, s})$ shift is injected to account for the unidentifiable single-run confounding.
+     where $A_{\text{item}} = 1.5 s_y$ and $A_{\text{within}} = 1.5 s_{\text{within}}$ (computed strictly from within-`(site, item)` residual df so large across-item variability never inflates within-site SD priors). When a site has only 1 observed run ($R = 1$) while planned $\sigma_{\text{run}, s} > 0$, an analytical $\text{Student-}t(\nu_{\text{run}, s}, 0, s_{\text{run}, s})$ shift is injected to account for the unidentifiable single-run confounding.
    - **Site Residual SDs & Intermediate Precision:** $\sigma_{\text{rep}, s} \sim \text{Half-}t_4(0, A_{\text{within}})$ per site $s \in \{A, B, C\}$, and deterministic $\sigma_{\text{IP}, s} = \sqrt{\sigma_{\text{run}, s}^2 + \sigma_{\text{rep}, s}^2}$.
    - **Likelihood:**
      - *Default Normal:* $y_n \sim \mathcal{N}(\mu_n, \sigma_{\text{rep}, s(n)}^2)$

@@ -8,7 +8,7 @@ SCHEMA COUPLING INVARIANT (DO NOT BREAK):
 - `export_doe_to_excel_bytes()` MUST name the combined sheet `"Master_Run_Sheet"`.
 - Both names are directly consumed by `src/evaluation/reporting.py:load_completed_run_sheet()` and
   validated by `REQUIRED_COLUMNS` in `src/evaluation/tost.py` and `src/evaluation/bayesian_lmm.py`.
-- Always read per-site dimensions via `plan.design.for_site(site_name)` so unbalanced layouts work identically.
+- All generated DoE sheets are balanced and paired across participating sites.
 """
 
 from __future__ import annotations
@@ -50,20 +50,12 @@ def generate_doe_run_sheet(
 
     analysts = [a.strip() for a in design.analyst_names if a.strip()]
 
+    item_ids = [f"{design.item_prefix}-{i:02d}" for i in range(1, design.n_items + 1)]
+    n_runs_s = design.n_runs
+    n_reps_s = design.n_reps
+
     for s_idx, site_name in enumerate(site_names):
         site_code = re.sub(r"[^A-Za-z0-9]+", "", site_name) or f"S{s_idx + 1}"
-        sd_spec = design.for_site(site_name)
-        n_items_s = sd_spec.n_items
-        n_runs_s = sd_spec.n_runs
-        n_reps_s = sd_spec.n_reps
-
-        if design.pairing == "paired":
-            item_ids = [f"{design.item_prefix}-{i:02d}" for i in range(1, n_items_s + 1)]
-        else:
-            item_ids = [
-                f"{site_code}-{design.item_prefix}-{i:02d}"
-                for i in range(1, n_items_s + 1)
-            ]
 
         site_rows: list[dict[str, Any]] = []
         if design.run_structure == "crossed":
@@ -219,41 +211,16 @@ def generate_protocol_markdown(plan: TransferPlan, run_sheet: pd.DataFrame) -> s
             "",
             "## 1. Planned Experimental Design (DoE)",
             "",
-            f"- **Design Balance:** {'Unbalanced (site-specific counts)' if d.unbalanced else 'Balanced across sites'}",
-            f"- **Pairing:** {'Paired / Crossed items shared across all sites' if d.pairing == 'paired' else 'Unpaired (independent items per site)'}",
+            "- **Design Structure:** Balanced Paired (same lots shared across all sites)",
             f"- **Run Structure:** {'Crossed (each run measures all items)' if d.run_structure == 'crossed' else 'Nested (independent runs per item)'}",
-            f"- **Total Unique Items Required:** {d.total_unique_items(n_sites, site_names)}"
-            + (
-                f" ({d.shared_items_count(site_names)} shared across all sites)"
-                if d.pairing == "paired"
-                else ""
-            ),
+            f"- **Total Unique Items Required:** {d.total_unique_items()} (shared across all sites)",
             f"- **Total Measurements Across All Sites:** {len(run_sheet)}",
+            f"- **Items per Site:** {d.n_items}",
+            f"- **Runs / Analysts per Site:** {d.n_runs} ({'per site' if d.run_structure == 'crossed' else 'per item'})",
+            f"- **Replicates per Item per Run:** {d.n_reps}",
+            f"- **Measurements per Site:** {d.observations_per_site}",
         ]
     )
-
-    if d.unbalanced:
-        lines.extend(
-            [
-                "",
-                "| Site | Items / Lots | Runs | Replicates / Item-Run | Total Measurements |",
-                "|---|---:|---:|---:|---:|",
-            ]
-        )
-        for sname in site_names:
-            sp = d.for_site(sname)
-            lines.append(
-                f"| {sname} | {sp.n_items} | {sp.n_runs} | {sp.n_reps} | {sp.observations} |"
-            )
-    else:
-        lines.extend(
-            [
-                f"- **Items per Site:** {d.n_items}",
-                f"- **Runs / Analysts per Site:** {d.n_runs} ({'per site' if d.run_structure == 'crossed' else 'per item'})",
-                f"- **Replicates per Item per Run:** {d.n_reps}",
-                f"- **Measurements per Site:** {d.observations_per_site}",
-            ]
-        )
 
     lines.extend(
         [
@@ -348,11 +315,8 @@ def export_doe_to_excel_bytes(plan: TransferPlan, run_sheet: pd.DataFrame) -> by
     ws_sum["A1"].font = title_font
 
     pr = plan.power_result
-    site_names = list(plan.sites.keys())
-    per_site_summary = ", ".join(
-        f"{s}: {plan.design.for_site(s).n_items}×{plan.design.for_site(s).n_runs}×{plan.design.for_site(s).n_reps} ({plan.design.for_site(s).observations})"
-        for s in site_names
-    )
+    d = plan.design
+    per_site_summary = f"{d.n_items}×{d.n_runs}×{d.n_reps} ({d.observations_per_site} obs/site)"
     summary_rows = [
         ("Plan ID", plan.plan_id),
         ("Created (UTC)", plan.created_at_utc),
@@ -361,11 +325,10 @@ def export_doe_to_excel_bytes(plan: TransferPlan, run_sheet: pd.DataFrame) -> by
         ("Transfer Type", "Two-Way (TOST)" if plan.transfer_type == "two_way" else "Three-Way (Bayesian LMM)"),
         ("Analysis Scale", plan.criteria.scale),
         ("Equivalence Margin", format_margin_display(plan)),
-        ("Design Balance", "Unbalanced (site-specific)" if plan.design.unbalanced else "Balanced"),
-        ("Pairing", plan.design.pairing),
-        ("Run Structure", plan.design.run_structure),
+        ("Design Structure", "Balanced Paired"),
+        ("Run Structure", d.run_structure),
         ("Per-Site Layout (Items×Runs×Reps)", per_site_summary),
-        ("Total Unique Items", plan.design.total_unique_items(len(site_names), site_names)),
+        ("Total Unique Items", d.total_unique_items()),
         ("Total Observations", len(run_sheet)),
         ("Target Power", f"{plan.criteria.target_power:.1%}"),
         ("Conditional Power", f"{pr.conditional_power:.1%}" if pr else "N/A"),

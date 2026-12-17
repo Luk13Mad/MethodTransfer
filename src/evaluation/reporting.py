@@ -5,7 +5,7 @@ ARCHITECTURAL ROLE (Step 2 I/O & Formatting Utility — no Streamlit/PyMC import
   1. `load_completed_run_sheet()`: reads CSV/Excel and auto-selects `"Master_Run_Sheet"` from
      Tab 3 Excel workbooks (uses `pd.read_excel`, NOT deprecated `ExcelFile.parse`).
   2. `simulate_completed_experiment()`: generates synthetic completed run-sheets respecting
-     `plan.design.for_site(...)`, `plan.criteria.scale`, and all variance components.
+     `plan.design`, `plan.criteria.scale`, and all variance components.
   3. `format_effect_value()`: unified native vs. `% / GMR` formatting shared by Tab 4 UI and
      exported Markdown reports.
   4. `generate_evaluation_report_markdown()`: audit-ready Markdown evaluation report.

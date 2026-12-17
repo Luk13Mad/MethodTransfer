@@ -69,7 +69,6 @@ from src.models import (
     DesignSpec,
     EquivalenceCriteria,
     SharedUncertainty,
-    SiteDesignSpec,
     SiteUncertainty,
     TransferPlan,
     VarianceComponent,
@@ -112,15 +111,14 @@ def _init_session_state() -> None:
     - `uploaded_df`, `uploaded_filename`, `data_summary`: Tab 1 historical/pilot upload & ANOVA summary.
     - `grid_search_df`: Tab 2 cached DoE grid-search DataFrame (only recomputed on button click).
     - `design_n_items`, `design_n_runs`, `design_n_reps`: Tab 2 balanced design defaults/applied values.
-    - `design_unbalanced`, `site_design_overrides`: Tab 2 per-site unbalanced dimensions keyed by site name.
     - `eval_df`, `eval_source_label`: Tab 4 loaded or simulated completed run-sheet DataFrame.
     - `eval_result`, `eval_plan_used`: Tab 4 cached EvaluationResult + plan snapshot (prevents re-running PyMC).
     - `eval_prior_sens_df`: Tab 4 cached 3-regime Prior Sensitivity DataFrame (cleared on new evaluation run).
 
     WIDGET-KEY RULE:
-    Inputs with explicit keys (`ui_n_*`, `ui_unbal_*`, `ui_design_unbalanced`) override `value=`
-    once instantiated. Whenever applying a recommended design programmatically, delete matching
-    `ui_*` keys before `st.rerun()` so widgets immediately reflect the new values.
+    Inputs with explicit keys (`ui_n_*`) override `value=` once instantiated. Whenever applying a
+    recommended design programmatically, delete matching `ui_*` keys before `st.rerun()` so widgets
+    immediately reflect the new values.
     """
     defaults: dict[str, Any] = {
         "uploaded_df": None,
@@ -130,8 +128,6 @@ def _init_session_state() -> None:
         "design_n_items": 4,
         "design_n_runs": 3,
         "design_n_reps": 2,
-        "design_unbalanced": False,
-        "site_design_overrides": {},
         "eval_df": None,
         "eval_source_label": None,
         "eval_result": None,
@@ -161,8 +157,8 @@ def _render_terminology_guide() -> None:
     with st.expander("📖 Terminology & Variance Hierarchy Guide", expanded=False):
         st.markdown(
             """
-- **Items (Lots / Batches / Samples):** Distinct physical test materials measured in the study (e.g., production lots or specimens).
-  - **Across-Item SD ($\\sigma_{\\text{item}}$):** True lot-to-lot variation. In a **Paired** design (same lots split across all sites), across-item variability cancels out when comparing site means; in an **Unpaired** design, it adds to comparison uncertainty.
+- **Items (Lots / Batches / Samples):** Distinct physical test materials measured in the study (e.g., production lots or specimens), shared across all participating sites in a balanced paired design.
+  - **Across-Item SD ($\\sigma_{\\text{item}}$):** True lot-to-lot variation. Because the same lots are measured across all sites, across-item variability cancels out in site mean contrasts (it is still modeled for lot-level variation and simulation).
   - **Site × Item Interaction SD ($\\sigma_{\\text{site}\\times\\text{item}}$):** Lot-dependent site bias (e.g., matrix effects where Site B reads slightly higher on Lot 1 and lower on Lot 2).
 - **Runs (Analytical Runs / Days / Analysts / Calibrations):** Independent execution sessions within a site (different days, calibrations, instruments, or analysts).
   - **Between-Run SD ($\\sigma_{\\text{run}}$):** Day-to-day / analyst-to-analyst / calibration-to-calibration drift within a site.
@@ -494,6 +490,7 @@ def _configure_site_uncertainty(
             rep_sd=data_site_obj.rep_sd,
             source="data",
             n_observations=data_site_obj.n_observations,
+            ip_df_override=data_site_obj.ip_df_override,
         )
 
     # Manual or Pooled entry
@@ -614,7 +611,12 @@ def _configure_site_uncertainty(
         manual_ip_df_override: float | None = float(ip_df)
 
     if mode == "Mix: Pool Uploaded Data + Manual" and data_site_obj is not None:
-        pooled_run = pool_variance_components([data_site_obj.run_sd, manual_run_vc], source_label="pooled")
+        run_sources = (
+            [data_site_obj.run_sd, manual_run_vc]
+            if data_site_obj.run_sd.source == "data"
+            else [manual_run_vc]
+        )
+        pooled_run = pool_variance_components(run_sources, source_label="pooled")
         pooled_rep = pool_variance_components([data_site_obj.rep_sd, manual_rep_vc], source_label="pooled")
         st.caption(
             f"Pooled result → Run SD = {_analysis_scale_to_display(pooled_run.sd, scale)} (df={pooled_run.df:.1f}), "
@@ -681,7 +683,7 @@ def _configure_shared_uncertainty(
                 key="shared_item_sd",
                 help=(
                     "Material-to-material (lot-to-lot) variability across distinct items. "
-                    "Cancels out in fully paired transfers; adds directly to error in unpaired transfers."
+                    "Cancels out in balanced paired site comparisons; used for lot-to-lot modeling and simulation."
                 ),
             )
             in_df = sc2.number_input(
@@ -1054,25 +1056,14 @@ def main() -> None:
             _render_terminology_guide()
             render_tab2_math_methods()
             with st.container(border=True):
-                dc1, dc2 = st.columns(2)
-                pairing_choice = dc1.radio(
-                    "Item Pairing Across Sites",
-                    options=[
-                        "Paired / Crossed (same lots at all sites)",
-                        "Unpaired (independent lots per site)",
-                    ],
-                    index=0,
-                    help="Paired designs cancel out across-item variability in site bias comparisons.",
-                )
-                pairing = "paired" if pairing_choice.startswith("Paired") else "unpaired"
-
-                run_struct_choice = dc2.radio(
+                run_struct_choice = st.radio(
                     "Run / Analyst Structure",
                     options=[
                         "Crossed (each run tests all items)",
                         "Nested (independent runs per item)",
                     ],
                     index=0,
+                    horizontal=True,
                     help=(
                         "Crossed: e.g., 3 analytical runs/days at each site, each measuring all lots. "
                         "Nested: each lot gets its own independent runs."
@@ -1080,25 +1071,11 @@ def main() -> None:
                 )
                 run_structure = "crossed" if run_struct_choice.startswith("Crossed") else "nested"
 
-                unbalanced_mode = st.checkbox(
-                    "Unbalanced / Site-Specific Design (different items, runs, or replicates per site)",
-                    value=bool(st.session_state["design_unbalanced"]),
-                    key="ui_design_unbalanced",
-                    help=(
-                        "Enable when sites have different logistical capacities (e.g., Site A measures more "
-                        "items, runs, or replicates than Site B or C). In paired mode, items Lot-01..Lot-min "
-                        "are shared across all sites."
-                    ),
-                )
-                st.session_state["design_unbalanced"] = unbalanced_mode
-
                 run_label_suffix = " (per site)" if run_structure == "crossed" else " (per item)"
-                site_designs_map: dict[str, SiteDesignSpec] = {}
-                overrides_store: dict[str, dict[str, int]] = st.session_state["site_design_overrides"]
 
                 items_help = (
                     "Number of distinct physical items/lots/batches measured at each site. "
-                    "In Paired mode, the same lots (Lot-01..Lot-N) are shared across all sites."
+                    "The same lots (Lot-01..Lot-N) are shared across all sites (balanced paired design)."
                 )
                 runs_help = (
                     "Number of independent analytical runs (days, calibrations, instruments, or analysts). "
@@ -1110,132 +1087,49 @@ def main() -> None:
                     "(under repeatability conditions: same day, analyst, and calibration)."
                 )
 
-                if not unbalanced_mode:
-                    sc1, sc2, sc3 = st.columns(3)
-                    n_items = int(
-                        sc1.number_input(
-                            "Items / Lots per Site",
-                            min_value=1,
-                            max_value=50,
-                            value=int(st.session_state["design_n_items"]),
-                            step=1,
-                            key="ui_n_items",
-                            help=items_help,
-                        )
+                sc1, sc2, sc3 = st.columns(3)
+                n_items = int(
+                    sc1.number_input(
+                        "Items / Lots per Site",
+                        min_value=1,
+                        max_value=50,
+                        value=int(st.session_state["design_n_items"]),
+                        step=1,
+                        key="ui_n_items",
+                        help=items_help,
                     )
-                    n_runs = int(
-                        sc2.number_input(
-                            f"Runs / Analysts{run_label_suffix}",
-                            min_value=1,
-                            max_value=30,
-                            value=int(st.session_state["design_n_runs"]),
-                            step=1,
-                            key="ui_n_runs",
-                            help=runs_help,
-                        )
+                )
+                n_runs = int(
+                    sc2.number_input(
+                        f"Runs / Analysts{run_label_suffix}",
+                        min_value=1,
+                        max_value=30,
+                        value=int(st.session_state["design_n_runs"]),
+                        step=1,
+                        key="ui_n_runs",
+                        help=runs_help,
                     )
-                    n_reps = int(
-                        sc3.number_input(
-                            "Replicates per Item-Run",
-                            min_value=1,
-                            max_value=20,
-                            value=int(st.session_state["design_n_reps"]),
-                            step=1,
-                            key="ui_n_reps",
-                            help=reps_help,
-                        )
+                )
+                n_reps = int(
+                    sc3.number_input(
+                        "Replicates per Item-Run",
+                        min_value=1,
+                        max_value=20,
+                        value=int(st.session_state["design_n_reps"]),
+                        step=1,
+                        key="ui_n_reps",
+                        help=reps_help,
                     )
-                    st.session_state["design_n_items"] = n_items
-                    st.session_state["design_n_runs"] = n_runs
-                    st.session_state["design_n_reps"] = n_reps
-                else:
-                    st.caption(
-                        "Configure Items, Runs, and Replicates independently for each site:"
-                    )
-                    for s_idx, sname in enumerate(cfg["site_names"]):
-                        prev = overrides_store.get(
-                            sname,
-                            {
-                                "n_items": int(st.session_state["design_n_items"]),
-                                "n_runs": int(st.session_state["design_n_runs"]),
-                                "n_reps": int(st.session_state["design_n_reps"]),
-                            },
-                        )
-                        u_lbl, u1, u2, u3, u_tot = st.columns([1.15, 1.0, 1.0, 1.0, 0.75])
-                        role_str = "Ref" if s_idx == 0 else f"Rec {s_idx}"
-                        u_lbl.markdown(f"**{sname}**  \n*{role_str}*")
-                        si_items = int(
-                            u1.number_input(
-                                "Items",
-                                min_value=1,
-                                max_value=50,
-                                value=int(prev["n_items"]),
-                                step=1,
-                                key=f"ui_unbal_items_{s_idx}",
-                                help=items_help if s_idx == 0 else None,
-                            )
-                        )
-                        si_runs = int(
-                            u2.number_input(
-                                "Runs",
-                                min_value=1,
-                                max_value=30,
-                                value=int(prev["n_runs"]),
-                                step=1,
-                                key=f"ui_unbal_runs_{s_idx}",
-                                help=runs_help if s_idx == 0 else None,
-                            )
-                        )
-                        si_reps = int(
-                            u3.number_input(
-                                "Reps",
-                                min_value=1,
-                                max_value=20,
-                                value=int(prev["n_reps"]),
-                                step=1,
-                                key=f"ui_unbal_reps_{s_idx}",
-                                help=reps_help if s_idx == 0 else None,
-                            )
-                        )
-                        sp = SiteDesignSpec(n_items=si_items, n_runs=si_runs, n_reps=si_reps)
-                        site_designs_map[sname] = sp
-                        overrides_store[sname] = {
-                            "n_items": si_items,
-                            "n_runs": si_runs,
-                            "n_reps": si_reps,
-                        }
-                        u_tot.metric("Obs", f"{sp.observations}")
-
-                    # Keep fallback scalars aligned with Reference Site A
-                    ref_sp = site_designs_map[cfg["site_names"][0]]
-                    n_items, n_runs, n_reps = ref_sp.n_items, ref_sp.n_runs, ref_sp.n_reps
-
-                    if pairing == "paired":
-                        shared_cnt = min(sp.n_items for sp in site_designs_map.values())
-                        max_cnt = max(sp.n_items for sp in site_designs_map.values())
-                        if shared_cnt == max_cnt:
-                            st.caption(
-                                f"Paired overlap: all sites share the same **{shared_cnt}** items (`Lot-01` to `Lot-{shared_cnt:02d}`)."
-                            )
-                        else:
-                            extra_parts = [
-                                f"{sn}: +{sp.n_items - shared_cnt}"
-                                for sn, sp in site_designs_map.items()
-                                if sp.n_items > shared_cnt
-                            ]
-                            st.caption(
-                                f"Partial paired overlap: **`Lot-01` to `Lot-{shared_cnt:02d}`** ({shared_cnt} items) are shared across all sites; "
-                                f"additional single/subset-site items ({', '.join(extra_parts)}) are combined via exact GLS."
-                            )
+                )
+                st.session_state["design_n_items"] = n_items
+                st.session_state["design_n_runs"] = n_runs
+                st.session_state["design_n_reps"] = n_reps
 
             design = DesignSpec(
                 n_items=n_items,
                 n_runs=n_runs,
                 n_reps=n_reps,
-                pairing=pairing,  # type: ignore[arg-type]
                 run_structure=run_structure,  # type: ignore[arg-type]
-                unbalanced=unbalanced_mode,
-                site_designs=site_designs_map,
             )
 
             power_res = analyze_power(sites=sites, shared=shared_unc, criteria=criteria, design=design)
@@ -1255,15 +1149,9 @@ def main() -> None:
                 f"{power_res.conditional_power:.1%}",
                 help="Mean equivalence power evaluated at point estimates of SDs.",
             )
-            tot_obs = design.total_observations(n_sites, cfg["site_names"])
-            tot_lots = design.total_unique_items(n_sites, cfg["site_names"])
-            if design.unbalanced:
-                obs_breakdown = " · ".join(
-                    f"{s}: {design.for_site(s).observations}" for s in cfg["site_names"]
-                )
-                obs_delta_text = f"{obs_breakdown} ({tot_lots} lots)"
-            else:
-                obs_delta_text = f"{design.observations_per_site}/site · {tot_lots} lots"
+            tot_obs = design.total_observations(n_sites)
+            tot_lots = design.total_unique_items()
+            obs_delta_text = f"{design.observations_per_site}/site · {tot_lots} shared lots"
             m3.metric(
                 "Total Measurements",
                 f"{tot_obs}",
@@ -1322,7 +1210,7 @@ def main() -> None:
                 )
                 st.plotly_chart(plot_variance_budget(budget_df), width="stretch")
                 # Highlight the dominant variance driver across comparisons
-                driver_cols = ["Between-Run (%)", "Repeatability (%)", "Site × Item (%)", "Across-Item (%)"]
+                driver_cols = ["Between-Run (%)", "Repeatability (%)", "Site × Item (%)"]
                 avg_shares = {c_lbl.replace(" (%)", ""): float(budget_df[c_lbl].mean()) for c_lbl in driver_cols}
                 top_driver, top_pct = max(avg_shares.items(), key=lambda kv: kv[1])
                 if top_pct > 0:
@@ -1330,7 +1218,6 @@ def main() -> None:
                         "Between-Run": "increasing **Runs / Analysts** will give the largest power gain",
                         "Repeatability": "increasing **Replicates**, **Runs**, or **Items** will reduce this error",
                         "Site × Item": "only testing **more distinct Items / Lots** will reduce this component",
-                        "Across-Item": "switching to **Paired items** or adding **more Items / Lots** will give the largest gain",
                     }[top_driver]
                     st.info(
                         f"**Primary Variance Driver:** **{top_driver}** accounts for ~**{top_pct:.1f}%** of "
@@ -1357,19 +1244,7 @@ def main() -> None:
         st.divider()
         st.markdown("### DoE Sample Size Search & Sensitivity Heatmap")
         st.caption(
-            "Sweep combinations of Items, Runs, and Replicates to identify the minimum-effort design meeting your target power."
-        )
-        search_scope_choice = st.radio(
-            "Search Scope",
-            options=[
-                "Optimize all sites equally (balanced)",
-                f"Optimize Receiving Site(s) only (keep {cfg['site_names'][0]} fixed at current counts)",
-            ],
-            index=1 if unbalanced_mode else 0,
-            horizontal=True,
-        )
-        optimize_scope = (
-            "all_sites" if search_scope_choice.startswith("Optimize all") else "receiving_only"
+            "Sweep balanced combinations of Items, Runs, and Replicates to identify the minimum-effort design meeting your target power."
         )
 
         g1, g2, g3, g4 = st.columns([1, 1, 1, 0.9])
@@ -1388,18 +1263,12 @@ def main() -> None:
                     item_range=range(item_min, item_max + 1),
                     run_range=range(run_min, run_max + 1),
                     rep_range=range(rep_min, rep_max + 1),
-                    optimize_scope=optimize_scope,  # type: ignore[arg-type]
                 )
                 st.session_state["grid_search_df"] = grid_df
 
         grid_df = st.session_state.get("grid_search_df")
         if grid_df is not None and not grid_df.empty:
             passing = grid_df.loc[grid_df["meets_target"]]
-            grid_scope = (
-                str(grid_df["optimize_scope"].iloc[0])
-                if "optimize_scope" in grid_df.columns
-                else "all_sites"
-            )
             hc1, hc2 = st.columns([1.2, 1.0])
             with hc1:
                 rep_choices = sorted(grid_df["n_reps"].unique().tolist())
@@ -1416,41 +1285,19 @@ def main() -> None:
                 st.markdown("**Top Recommended Designs**")
                 if not passing.empty:
                     top = passing.iloc[0]
-                    scope_note = (
-                        f" (Receiving site(s), keeping {cfg['site_names'][0]} fixed)"
-                        if grid_scope == "receiving_only"
-                        else ""
-                    )
                     st.info(
-                        f"**Most Efficient Design Passing Target{scope_note}:** "
+                        f"**Most Efficient Design Passing Target:** "
                         f"**{int(top['n_items'])} items × {int(top['n_runs'])} runs × {int(top['n_reps'])} reps** "
                         f"({int(top['total_obs'])} total obs, Joint Power = **{top['joint_power']:.1%}**)"
                     )
                     if st.button("Apply Top Recommended Design", width="stretch"):
                         # Clear cached widget keys so inputs pick up the newly applied values cleanly
                         for wk in list(st.session_state.keys()):
-                            if wk.startswith(("ui_n_", "ui_unbal_", "ui_design_unbalanced")):
+                            if wk.startswith("ui_n_"):
                                 del st.session_state[wk]
-                        if grid_scope == "receiving_only":
-                            ref_name = cfg["site_names"][0]
-                            ref_curr = design.for_site(ref_name)
-                            st.session_state["design_unbalanced"] = True
-                            st.session_state["site_design_overrides"][ref_name] = {
-                                "n_items": ref_curr.n_items,
-                                "n_runs": ref_curr.n_runs,
-                                "n_reps": ref_curr.n_reps,
-                            }
-                            for rec_name in cfg["site_names"][1:]:
-                                st.session_state["site_design_overrides"][rec_name] = {
-                                    "n_items": int(top["n_items"]),
-                                    "n_runs": int(top["n_runs"]),
-                                    "n_reps": int(top["n_reps"]),
-                                }
-                        else:
-                            st.session_state["design_unbalanced"] = False
-                            st.session_state["design_n_items"] = int(top["n_items"])
-                            st.session_state["design_n_runs"] = int(top["n_runs"])
-                            st.session_state["design_n_reps"] = int(top["n_reps"])
+                        st.session_state["design_n_items"] = int(top["n_items"])
+                        st.session_state["design_n_runs"] = int(top["n_runs"])
+                        st.session_state["design_n_reps"] = int(top["n_reps"])
                         st.rerun()
                 else:
                     st.warning("No design in this grid reached the target power. Expand the search ranges.")
@@ -1512,13 +1359,10 @@ def main() -> None:
             n_items=design.n_items,
             n_runs=design.n_runs,
             n_reps=design.n_reps,
-            pairing=design.pairing,
             run_structure=design.run_structure,
             item_prefix=item_prefix.strip() or "Lot",
             run_prefix=run_prefix.strip() or "Run",
             analyst_names=[a.strip() for a in analyst_str.split(",") if a.strip()],
-            unbalanced=design.unbalanced,
-            site_designs=design.site_designs,
         )
 
         plan = TransferPlan.create(

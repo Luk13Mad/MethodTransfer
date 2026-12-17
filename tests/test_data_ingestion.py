@@ -44,6 +44,13 @@ def test_pool_variance_components():
     assert math.isclose(pooled.sd, expected_sd, rel_tol=1e-9)
     assert math.isclose(pooled.df, 40.0)
 
+    # Missing run-column placeholder (sd=0, df=1) must not dilute a substantive manual run SD
+    placeholder = VarianceComponent(sd=0.0, df=1.0, source="manual", notes="No run column; within-item variability assigned to repeatability")
+    manual = VarianceComponent(sd=1.0, df=4.0, source="manual", notes="Manual between-run estimate")
+    pooled_clean = pool_variance_components([placeholder, manual])
+    assert math.isclose(pooled_clean.sd, 1.0, rel_tol=1e-9)
+    assert math.isclose(pooled_clean.df, 4.0, rel_tol=1e-9)
+
 
 def test_variance_component_recovery_single_site():
     rng = np.random.default_rng(123)

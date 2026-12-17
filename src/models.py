@@ -11,12 +11,9 @@ KEY INVARIANTS FOR HUMANS & AI AGENTS:
    `rep_sd`, `item_sd`, `site_by_item_sd`), margins (`lower_margin`, `upper_margin`), and
    biases (`expected_bias_b`, `expected_bias_c`) are stored on the natural-log scale.
    `SiteUncertainty.mean` is ALWAYS stored in native units for display and demo simulation.
-2. Unbalanced design access: NEVER read `design.n_items`, `design.n_runs`, or `design.n_reps`
-   directly in per-site math or run-sheet loops. Always call `design.for_site(site_name)` so
-   balanced and unbalanced modes share one code path.
-3. Serialization compatibility: When adding new fields to any dataclass below, always give them
-   safe defaults and handle missing keys in `TransferPlan.from_dict()` so previously exported
-   `.json` transfer plans keep loading cleanly.
+2. Balanced paired design invariant: All planned method transfer designs are paired (shared items
+   across all participating sites) and balanced (identical `n_items`, `n_runs`, and `n_reps`
+   per site).
 """
 
 from __future__ import annotations
@@ -27,7 +24,6 @@ import json
 from typing import Any, Literal
 
 TransferType = Literal["two_way", "three_way"]
-DesignPairing = Literal["paired", "unpaired"]
 RunStructure = Literal["crossed", "nested"]
 ScaleType = Literal["absolute", "relative_log"]
 ThreeWayComparisonMode = Literal["vs_reference", "all_pairwise"]
@@ -110,54 +106,16 @@ class SharedUncertainty:
 
 
 @dataclass
-class SiteDesignSpec:
-    """Per-site experimental dimensions used in unbalanced method transfer designs."""
-
-    n_items: int = 3
-    n_runs: int = 2
-    n_reps: int = 2
-
-    def runs_count(self, run_structure: RunStructure) -> int:
-        return self.n_runs if run_structure == "crossed" else self.n_items * self.n_runs
-
-    @property
-    def observations(self) -> int:
-        return self.n_items * self.n_runs * self.n_reps
-
-    def validate(self, label: str = "Site") -> None:
-        if self.n_items < 1:
-            raise ValueError(f"{label}: n_items must be >= 1.")
-        if self.n_runs < 1:
-            raise ValueError(f"{label}: n_runs must be >= 1.")
-        if self.n_reps < 1:
-            raise ValueError(f"{label}: n_reps must be >= 1.")
-
-
-@dataclass
 class DesignSpec:
-    """Experimental design dimensions for a method transfer DoE (balanced or unbalanced)."""
+    """Experimental design dimensions for a balanced paired method transfer DoE."""
 
     n_items: int = 3
     n_runs: int = 2
     n_reps: int = 2
-    pairing: DesignPairing = "paired"
     run_structure: RunStructure = "crossed"
     item_prefix: str = "Lot"
     run_prefix: str = "Run"
     analyst_names: list[str] = field(default_factory=list)
-    unbalanced: bool = False
-    site_designs: dict[str, SiteDesignSpec] = field(default_factory=dict)
-
-    def for_site(self, site_name: str) -> SiteDesignSpec:
-        """Return effective (n_items, n_runs, n_reps) for a specific site.
-
-        INVARIANT: All per-site calculations in `power_analysis.py` and `doe_generator.py`
-        must call this accessor instead of reading top-level `n_items`/`n_runs`/`n_reps`
-        directly, ensuring balanced and unbalanced designs follow one unified code path.
-        """
-        if self.unbalanced and site_name in self.site_designs:
-            return self.site_designs[site_name]
-        return SiteDesignSpec(n_items=self.n_items, n_runs=self.n_runs, n_reps=self.n_reps)
 
     @property
     def runs_per_site(self) -> int:
@@ -169,42 +127,19 @@ class DesignSpec:
     def observations_per_site(self) -> int:
         return self.n_items * self.n_runs * self.n_reps
 
-    def observations_by_site(self, site_names: list[str]) -> dict[str, int]:
-        return {s: self.for_site(s).observations for s in site_names}
-
-    def total_observations(self, n_sites: int, site_names: list[str] | None = None) -> int:
-        if self.unbalanced and site_names:
-            return sum(self.for_site(s).observations for s in site_names)
-        if self.unbalanced and self.site_designs:
-            return sum(sd.observations for sd in self.site_designs.values())
+    def total_observations(self, n_sites: int) -> int:
         return self.observations_per_site * n_sites
 
-    def total_unique_items(self, n_sites: int, site_names: list[str] | None = None) -> int:
-        if self.unbalanced and site_names:
-            counts = [self.for_site(s).n_items for s in site_names]
-            return max(counts) if self.pairing == "paired" else sum(counts)
-        if self.unbalanced and self.site_designs:
-            counts = [sd.n_items for sd in self.site_designs.values()]
-            return max(counts) if self.pairing == "paired" else sum(counts)
-        return self.n_items if self.pairing == "paired" else self.n_items * n_sites
+    def total_unique_items(self) -> int:
+        return self.n_items
 
-    def shared_items_count(self, site_names: list[str]) -> int:
-        """Number of items measured at ALL listed sites (0 if unpaired)."""
-        if self.pairing != "paired" or not site_names:
-            return 0
-        return min(self.for_site(s).n_items for s in site_names)
-
-    def validate(self, site_names: list[str] | None = None) -> None:
+    def validate(self) -> None:
         if self.n_items < 1:
             raise ValueError("n_items must be >= 1.")
         if self.n_runs < 1:
             raise ValueError("n_runs must be >= 1.")
         if self.n_reps < 1:
             raise ValueError("n_reps must be >= 1.")
-        if self.unbalanced:
-            names_to_check = site_names if site_names else list(self.site_designs.keys())
-            for s in names_to_check:
-                self.for_site(s).validate(label=s)
 
 
 @dataclass
@@ -284,7 +219,6 @@ class TransferPlan:
     design: DesignSpec
     power_result: PowerResult | None = None
     notes: str = ""
-    schema_version: str = "1.0"
 
     @classmethod
     def create(
@@ -331,11 +265,11 @@ class TransferPlan:
                 mean=float(v["mean"]),
                 run_sd=VarianceComponent(**v["run_sd"]),
                 rep_sd=VarianceComponent(**v["rep_sd"]),
-                source=v.get("source", "manual"),
-                n_observations=v.get("n_observations"),
-                ip_df_override=v.get("ip_df_override"),
-                copied_from_site=v.get("copied_from_site"),
-                copied_inflation=float(v.get("copied_inflation", 1.0)),
+                source=v["source"],
+                n_observations=v["n_observations"],
+                ip_df_override=v["ip_df_override"],
+                copied_from_site=v["copied_from_site"],
+                copied_inflation=float(v["copied_inflation"]),
             )
             for k, v in data["sites"].items()
         }
@@ -343,21 +277,13 @@ class TransferPlan:
             item_sd=VarianceComponent(**data["shared_uncertainty"]["item_sd"]),
             site_by_item_sd=VarianceComponent(**data["shared_uncertainty"]["site_by_item_sd"]),
         )
-        def _parse_design(raw_d: dict[str, Any]) -> DesignSpec:
-            d_copy = dict(raw_d)
-            sd_raw = d_copy.get("site_designs") or {}
-            d_copy["site_designs"] = {
-                sk: SiteDesignSpec(**sv) for sk, sv in sd_raw.items()
-            }
-            return DesignSpec(**d_copy)
-
         criteria = EquivalenceCriteria(**data["criteria"])
-        design = _parse_design(data["design"])
+        design = DesignSpec(**data["design"])
         pr_raw = data.get("power_result")
         power_result = None
         if pr_raw is not None:
             pr_copy = dict(pr_raw)
-            pr_copy["design"] = _parse_design(pr_copy["design"])
+            pr_copy["design"] = DesignSpec(**pr_copy["design"])
             power_result = PowerResult(**pr_copy)
         return cls(
             plan_id=data["plan_id"],
@@ -371,8 +297,7 @@ class TransferPlan:
             criteria=criteria,
             design=design,
             power_result=power_result,
-            notes=data.get("notes", ""),
-            schema_version=data.get("schema_version", "1.0"),
+            notes=data["notes"],
         )
 
     @classmethod

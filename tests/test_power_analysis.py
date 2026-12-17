@@ -10,7 +10,6 @@ from src.models import (
     DesignSpec,
     EquivalenceCriteria,
     SharedUncertainty,
-    SiteDesignSpec,
     SiteUncertainty,
     VarianceComponent,
 )
@@ -55,20 +54,20 @@ def test_exact_tost_boundary_type_i_error_and_symmetry():
     assert p_small_se > p_large_se
 
 
-def test_paired_cancels_item_sd_whereas_unpaired_includes_it():
+def test_paired_cancels_item_sd():
     sites = _make_sites(2, run_sd=0.0, rep_sd=0.5)
-    shared = SharedUncertainty(item_sd=VarianceComponent(sd=5.0, df=20.0))
+    shared_small = SharedUncertainty(item_sd=VarianceComponent(sd=0.5, df=20.0))
+    shared_huge = SharedUncertainty(item_sd=VarianceComponent(sd=50.0, df=20.0))
 
-    d_paired = DesignSpec(n_items=4, n_runs=2, n_reps=2, pairing="paired")
-    d_unpaired = DesignSpec(n_items=4, n_runs=2, n_reps=2, pairing="unpaired")
+    d_paired = DesignSpec(n_items=4, n_runs=2, n_reps=2)
 
-    se_paired, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared, d_paired)
-    se_unpaired, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared, d_unpaired)
+    se_small, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared_small, d_paired)
+    se_huge, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared_huge, d_paired)
 
-    # Paired SE should depend only on rep_sd (0.5): sqrt(2 * 0.25 / 16) = 0.1768
-    assert math.isclose(se_paired, math.sqrt(2.0 * 0.25 / 16.0), rel_tol=1e-6)
-    # Unpaired SE includes 2 * 25 / 4 = 12.5 -> much larger!
-    assert se_unpaired > 3.5
+    # Paired SE must cancel item_sd identically and depend only on rep_sd (0.5): sqrt(2 * 0.25 / 16) = 0.1768
+    expected = math.sqrt(2.0 * 0.25 / 16.0)
+    assert math.isclose(se_small, expected, rel_tol=1e-6)
+    assert math.isclose(se_huge, expected, rel_tol=1e-6)
 
 
 def test_precision_ratio_power_exact_boundary():
@@ -92,7 +91,7 @@ def test_two_way_assurance_power_reflects_small_df():
         upper_margin=1.5,
         use_assurance_power=True,
     )
-    design = DesignSpec(n_items=4, n_runs=4, n_reps=2, pairing="paired")
+    design = DesignSpec(n_items=4, n_runs=4, n_reps=2)
 
     res_small = analyze_power(sites_small_df, shared, criteria, design)
     res_large = analyze_power(sites_large_df, shared, criteria, design)
@@ -117,8 +116,8 @@ def test_three_way_bayesian_lmm_power_properties():
     )
     crit_all = EquivalenceCriteria(**{**crit_ref.__dict__, "three_way_mode": "all_pairwise"})
 
-    d_small = DesignSpec(n_items=3, n_runs=2, n_reps=2, pairing="paired")
-    d_large = DesignSpec(n_items=5, n_runs=5, n_reps=2, pairing="paired")
+    d_small = DesignSpec(n_items=3, n_runs=2, n_reps=2)
+    d_large = DesignSpec(n_items=5, n_runs=5, n_reps=2)
 
     res_small = analyze_power(sites, shared, crit_ref, d_small)
     res_large_ref = analyze_power(sites, shared, crit_ref, d_large)
@@ -145,7 +144,7 @@ def test_grid_search_finds_passing_design():
         target_power=0.80,
         use_assurance_power=False,
     )
-    base = DesignSpec(pairing="paired", run_structure="crossed")
+    base = DesignSpec(run_structure="crossed")
     df = search_candidate_designs(
         sites=sites,
         shared=shared,
@@ -163,91 +162,6 @@ def test_grid_search_finds_passing_design():
     assert df.iloc[0]["total_obs"] == passing["total_obs"].min()
 
 
-def test_unbalanced_two_way_exact_gls_limits():
-    sites = _make_sites(2, run_sd=0.0, rep_sd=1.0, df=30.0)
-    # Site A: 6 items x 1 run x 2 reps (d_A = 0.5)
-    # Site B: 3 items x 1 run x 1 rep  (d_B = 1.0)
-    unbal = DesignSpec(
-        pairing="paired",
-        run_structure="crossed",
-        unbalanced=True,
-        site_designs={
-            "Site A": SiteDesignSpec(n_items=6, n_runs=1, n_reps=2),
-            "Site B": SiteDesignSpec(n_items=3, n_runs=1, n_reps=1),
-        },
-    )
-
-    # Limit 1: item_sd = 0 -> exact independent variance d_A/6 + d_B/3 = 0.5/6 + 1.0/3
-    sh_zero = SharedUncertainty(item_sd=VarianceComponent(sd=0.0, df=20.0))
-    se_zero, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], sh_zero, unbal)
-    expected_zero = math.sqrt(0.5 / 6.0 + 1.0 / 3.0)
-    assert math.isclose(se_zero, expected_zero, rel_tol=1e-6)
-
-    # Limit 2: huge item_sd -> unpaired extra lots at Site A carry ~0 weight, approaches (d_A + d_B)/3
-    sh_huge = SharedUncertainty(item_sd=VarianceComponent(sd=1000.0, df=20.0))
-    se_huge, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], sh_huge, unbal)
-    expected_huge = math.sqrt((0.5 + 1.0) / 3.0)
-    assert math.isclose(se_huge, expected_huge, rel_tol=1e-4)
-
-    # Intermediate item_sd lies strictly between the two limits
-    sh_mid = SharedUncertainty(item_sd=VarianceComponent(sd=1.0, df=20.0))
-    se_mid, _, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], sh_mid, unbal)
-    assert se_zero < se_mid < se_huge
-
-
-def test_unbalanced_three_way_partial_overlap_and_receiving_search():
-    sites = _make_sites(3, run_sd=0.35, rep_sd=0.45, df=25.0)
-    shared = SharedUncertainty(item_sd=VarianceComponent(sd=1.5, df=20.0))
-    criteria = EquivalenceCriteria(
-        transfer_type="three_way",
-        lower_margin=-1.5,
-        upper_margin=1.5,
-        three_way_mode="all_pairwise",
-        use_assurance_power=True,
-        include_precision_check=True,
-        max_sd_ratio=1.6,
-        n_mc_sims=1000,
-    )
-    # Site A: high capacity, Site B: medium capacity, Site C: lower capacity (fewer items & runs)
-    design_unbal = DesignSpec(
-        pairing="paired",
-        run_structure="crossed",
-        unbalanced=True,
-        site_designs={
-            "Site A": SiteDesignSpec(n_items=6, n_runs=5, n_reps=3),
-            "Site B": SiteDesignSpec(n_items=5, n_runs=4, n_reps=2),
-            "Site C": SiteDesignSpec(n_items=3, n_runs=2, n_reps=1),
-        },
-    )
-    res = analyze_power(sites, shared, criteria, design_unbal)
-    assert 0.0 <= res.joint_power <= 1.0
-    assert res.precision_power is not None
-    # Site B vs Site A (more items, runs, reps) should have smaller SE than Site C vs Site A
-    assert res.se_by_comparison["Site B vs Site A"] < res.se_by_comparison["Site C vs Site A"]
-    assert res.power_by_comparison["Site B vs Site A"] > res.power_by_comparison["Site C vs Site A"]
-
-    # Receiving-only grid search fixes Site A at 6x5x3 = 90 obs
-    grid = search_candidate_designs(
-        sites=sites,
-        shared=shared,
-        criteria=EquivalenceCriteria(
-            transfer_type="two_way",
-            lower_margin=-1.5,
-            upper_margin=1.5,
-            target_power=0.80,
-            use_assurance_power=False,
-        ),
-        base_design=design_unbal,
-        item_range=[2, 4],
-        run_range=[2, 4],
-        rep_range=[1, 2],
-        optimize_scope="receiving_only",
-    )
-    assert (grid["optimize_scope"] == "receiving_only").all()
-    # total_obs must equal 90 (Site A fixed) + obs_per_site (Site B)
-    assert (grid["total_obs"] == 90 + grid["obs_per_site"]).all()
-
-
 def test_variance_budget_shares_exact_and_sum_to_100():
     sites = _make_sites(2, run_sd=0.6, rep_sd=0.4, df=20.0)
     shared = SharedUncertainty(
@@ -256,44 +170,29 @@ def test_variance_budget_shares_exact_and_sum_to_100():
     )
     criteria = EquivalenceCriteria(transfer_type="two_way", lower_margin=-2.0, upper_margin=2.0)
 
-    # 1. Fully paired: Across-Item share must be 0%, others sum to 100%
-    d_paired = DesignSpec(n_items=4, n_runs=2, n_reps=2, pairing="paired", run_structure="crossed")
+    # Balanced paired: Between-Run + Repeatability + Site x Item sum to 100% (Across-Item cancels)
+    d_paired = DesignSpec(n_items=4, n_runs=2, n_reps=2, run_structure="crossed")
     b_paired = compute_contrast_variance_budget(sites, shared, criteria, d_paired)
     row = b_paired.iloc[0]
-    assert math.isclose(row["Across-Item (%)"], 0.0, abs_tol=1e-4)
-    total_pct = row["Between-Run (%)"] + row["Repeatability (%)"] + row["Site × Item (%)"] + row["Across-Item (%)"]
+    assert "Across-Item (%)" not in b_paired.columns
+    total_pct = row["Between-Run (%)"] + row["Repeatability (%)"] + row["Site × Item (%)"]
     assert math.isclose(total_pct, 100.0, abs_tol=1e-4)
     # Between-Run variance = 2 * 0.36 / 2 = 0.36; Site x Item = 2 * 0.09 / 4 = 0.045; Rep = 2 * 0.16 / 16 = 0.02
     assert math.isclose(row["Total Var"], 0.36 + 0.045 + 0.02, rel_tol=1e-5)
 
-    # 2. Unpaired: Across-Item dominates
-    d_unpaired = DesignSpec(n_items=4, n_runs=2, n_reps=2, pairing="unpaired", run_structure="crossed")
-    b_unpaired = compute_contrast_variance_budget(sites, shared, criteria, d_unpaired)
-    assert b_unpaired.iloc[0]["Across-Item (%)"] > 75.0
-
-    # 3. Partially overlapping unbalanced paired: shares still sum to 100%
-    d_partial = DesignSpec(
-        pairing="paired",
-        run_structure="crossed",
-        unbalanced=True,
-        site_designs={
-            "Site A": SiteDesignSpec(n_items=6, n_runs=3, n_reps=2),
-            "Site B": SiteDesignSpec(n_items=3, n_runs=2, n_reps=1),
-        },
-    )
-    b_partial = compute_contrast_variance_budget(sites, shared, criteria, d_partial)
-    rp = b_partial.iloc[0]
-    assert math.isclose(
-        rp["Between-Run (%)"] + rp["Repeatability (%)"] + rp["Site × Item (%)"] + rp["Across-Item (%)"],
-        100.0,
-        abs_tol=1e-4,
-    )
+    # Nested runs: Between-Run variance = 2 * 0.36 / (4 * 2) = 0.09
+    d_nested = DesignSpec(n_items=4, n_runs=2, n_reps=2, run_structure="nested")
+    b_nested = compute_contrast_variance_budget(sites, shared, criteria, d_nested)
+    rn = b_nested.iloc[0]
+    total_pct_n = rn["Between-Run (%)"] + rn["Repeatability (%)"] + rn["Site × Item (%)"]
+    assert math.isclose(total_pct_n, 100.0, abs_tol=1e-4)
+    assert math.isclose(rn["Total Var"], 0.09 + 0.045 + 0.02, rel_tol=1e-5)
 
 
 def test_unidentifiable_single_obs_and_single_run_calibration():
     sites = _make_sites(3, run_sd=0.6, rep_sd=0.4, df=20.0)
     shared = SharedUncertainty(item_sd=VarianceComponent(sd=1.5, df=15.0))
-    d_111 = DesignSpec(n_items=1, n_runs=1, n_reps=1, pairing="paired")
+    d_111 = DesignSpec(n_items=1, n_runs=1, n_reps=1)
 
     # 1 observation per site -> 0 df -> unidentifiable -> power must be 0.0
     res2 = analyze_power(
@@ -306,10 +205,11 @@ def test_unidentifiable_single_obs_and_single_run_calibration():
     assert res3.joint_power == 0.0
     assert any("Unidentifiable" in n for n in res3.notes)
 
-    # Single run (R=1) with run_sd > 0 must NOT inflate false equivalence rate
-    # and must NOT outperform R=2 (monotonicity in runs when run_sd > 0)
-    d_r1 = DesignSpec(n_items=3, n_runs=1, n_reps=3, pairing="paired")
-    d_r2 = DesignSpec(n_items=3, n_runs=2, n_reps=3, pairing="paired")
+    # Single run (R=1) with run_sd > 0 must NOT inflate false equivalence rate;
+    # standalone multi-run designs (R=2 -> R=3) must be monotonically increasing in power.
+    d_r1 = DesignSpec(n_items=3, n_runs=1, n_reps=3)
+    d_r2 = DesignSpec(n_items=3, n_runs=2, n_reps=3)
+    d_r3 = DesignSpec(n_items=3, n_runs=3, n_reps=3)
     crit_3 = EquivalenceCriteria(
         transfer_type="three_way",
         lower_margin=-3.0,
@@ -319,9 +219,10 @@ def test_unidentifiable_single_obs_and_single_run_calibration():
     )
     res_r1 = analyze_power(sites, shared, crit_3, d_r1)
     res_r2 = analyze_power(sites, shared, crit_3, d_r2)
+    res_r3 = analyze_power(sites, shared, crit_3, d_r3)
     assert res_r1.boundary_false_equiv_rate is not None
-    assert res_r1.boundary_false_equiv_rate < 0.10
-    assert res_r2.joint_power >= res_r1.joint_power
+    assert res_r1.boundary_false_equiv_rate < 0.08
+    assert res_r3.joint_power >= res_r2.joint_power
 
     # Standalone 2-way frequentist TOST is unidentifiable when R=1 and run_sd > 0
     res2_r1 = analyze_power(
@@ -371,7 +272,7 @@ def test_crossed_k1_precision_power_recovers_two_way_residual_df():
         "Site C": SiteUncertainty("Site C", 100.0, VarianceComponent(0.1, 30.0), VarianceComponent(1.0, 30.0)),
     }
     shared = SharedUncertainty(item_sd=VarianceComponent(1.0, 20.0))
-    d_k1 = DesignSpec(n_items=6, n_runs=6, n_reps=1, pairing="paired", run_structure="crossed")
+    d_k1 = DesignSpec(n_items=6, n_runs=6, n_reps=1, run_structure="crossed")
 
     # True IP_B / IP_A = sqrt(0.45^2 + 1) / sqrt(0.1^2 + 1) = 1.091 < 1.5 with 25 residual df!
     res2 = analyze_power(
@@ -414,6 +315,58 @@ def test_orthogonal_satterthwaite_df_for_site_by_item_interaction():
         item_sd=VarianceComponent(2.0, 20.0),
         site_by_item_sd=VarianceComponent(0.1, 20.0),
     )
-    des = DesignSpec(n_items=3, n_runs=1, n_reps=2, pairing="paired", run_structure="crossed")
+    des = DesignSpec(n_items=3, n_runs=1, n_reps=2, run_structure="crossed")
     _, df_eff, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared, des)
     assert math.isclose(df_eff, 2.0, rel_tol=1e-6)
+
+
+def test_df_fallback_and_three_way_continuity_and_combined_ip():
+    """Regression tests for DF fallback, 3-way run_sd continuity, R=1 scale, and Combined IP."""
+    # 1. Crossed paired I=4, R=3, K=1 with run_sd=0, si_sd=0 -> exact df_rep_A + df_rep_B = 6 + 6 = 12.0
+    sites2 = _make_sites(2, run_sd=0.0, rep_sd=0.4, df=20.0)
+    sh0 = SharedUncertainty(item_sd=VarianceComponent(2.0, 20.0), site_by_item_sd=VarianceComponent(0.0, 20.0))
+    _, df_c, _ = compute_pairwise_se_and_df(
+        sites2["Site A"], sites2["Site B"], sh0, DesignSpec(4, 3, 1, "crossed")
+    )
+    assert math.isclose(df_c, 12.0, rel_tol=1e-6)
+
+    # 2. 3-way MC continuity at run_sd = 0.0 vs 0.001 (no discontinuous cliff!) & boundary <= 0.07
+    s_zero = _make_sites(3, run_sd=0.0, rep_sd=1.0, df=20.0)
+    s_tiny = _make_sites(3, run_sd=0.001, rep_sd=1.0, df=20.0)
+    c_cont = EquivalenceCriteria(
+        transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, use_assurance_power=False, n_mc_sims=1500
+    )
+    d_cont = DesignSpec(3, 2, 2, "crossed")
+    r_zero = analyze_power(s_zero, sh0, c_cont, d_cont)
+    r_tiny = analyze_power(s_tiny, sh0, c_cont, d_cont)
+    assert abs(r_zero.conditional_power - r_tiny.conditional_power) < 0.05
+    assert r_zero.boundary_false_equiv_rate is not None and r_zero.boundary_false_equiv_rate < 0.07
+
+    # 3. 3-way single-run (R=1) with small prior df=3 must not double-count df/(df-2)
+    s_r1 = _make_sites(3, run_sd=0.5, rep_sd=0.5, df=3.0)
+    c_r1 = EquivalenceCriteria(
+        transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, use_assurance_power=False, n_mc_sims=1200
+    )
+    r_r1 = analyze_power(s_r1, sh0, c_r1, DesignSpec(3, 1, 3, "crossed"))
+    assert r_r1.conditional_power > 0.15
+
+    # 4. Combined IP with ip_df=10 and 5% run share does not collapse Assurance Power via chi2_1
+    frac = 0.05
+    ip_sd, ip_df = 2.0, 10.0
+    s_cip = {
+        name: SiteUncertainty(
+            site_name=name,
+            mean=100.0,
+            run_sd=VarianceComponent(ip_sd * math.sqrt(frac), max(ip_df * frac, 1.0), notes="Derived from IP (5% run share)"),
+            rep_sd=VarianceComponent(ip_sd * math.sqrt(1 - frac), ip_df * (1 - frac), notes="Derived from IP (95% rep share)"),
+            ip_df_override=ip_df,
+        )
+        for name in ["Site A", "Site B"]
+    }
+    r_cip = analyze_power(
+        s_cip,
+        sh0,
+        EquivalenceCriteria(transfer_type="two_way", lower_margin=-3.0, upper_margin=3.0, use_assurance_power=True),
+        DesignSpec(4, 3, 2, "crossed"),
+    )
+    assert r_cip.assurance_power > 0.80

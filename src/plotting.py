@@ -577,7 +577,6 @@ def plot_variance_budget(budget_df: pd.DataFrame) -> go.Figure:
         ("Between-Run (%)", "Between-Run", "#2E86AB"),
         ("Repeatability (%)", "Repeatability", "#48BFE3"),
         ("Site × Item (%)", "Site × Item", "#F18F01"),
-        ("Across-Item (%)", "Across-Item", "#E63946"),
     ]
     fig = go.Figure()
     for col, label, color in series:

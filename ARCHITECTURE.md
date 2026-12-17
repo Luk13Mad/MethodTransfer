@@ -15,7 +15,7 @@ app.py                         (Streamlit UI shell, session-state orchestration,
  ├── src/docs_faq.py           (Streamlit-rendered prose guides & FAQ — UI docs only)
  ├── src/plotting.py           (Pure Plotly figure builders — returns go.Figure, zero Streamlit)
  ├── src/doe_generator.py      (DoE run-sheet generation, Excel/CSV/Markdown exports)
- ├── src/power_analysis.py     (2-way TOST & 3-way Bayesian LMM power, GLS variance, grid search)
+ ├── src/power_analysis.py     (2-way TOST & 3-way Bayesian LMM power, variance budget, grid search)
  ├── src/data_ingestion.py     (CSV/Excel loading, scale transforms, ANOVA variance estimation, pooling)
  └── src/evaluation/           (Step 2 evaluators consuming TransferPlan + completed run-sheet)
       ├── interface.py         (Abstract MethodTransferEvaluator, ComparisonOutcome, EvaluationResult)
@@ -31,11 +31,10 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 
 | Responsibility | Canonical Location | Rule for Agents |
 |---|---|---|
-| Domain schemas & JSON persistence | `src/models.py` (`TransferPlan`, `DesignSpec`, `SiteDesignSpec`, `EquivalenceCriteria`, `SiteUncertainty`) | Add new plan/design fields here with safe defaults so `TransferPlan.from_dict()` stays backward-compatible with older `.json` plans. |
+| Domain schemas & JSON persistence | `src/models.py` (`TransferPlan`, `DesignSpec`, `EquivalenceCriteria`, `SiteUncertainty`) | Single source of truth for plan/design dataclasses and JSON persistence. |
 | Scale conversions (`%CV ↔ log_sd`, `% margin ↔ log bounds`) | `src/data_ingestion.py` (`cv_to_log_sd`, `log_sd_to_cv`, `pct_margin_to_log_bounds`) | Never reimplement $\sqrt{\ln(1+\text{CV}^2)}$ or ratio-to-log formulas elsewhere. |
 | Variance pooling (df-weighted SS) | `src/data_ingestion.py` (`pool_variance_components`) | Reuse directly for any multi-source variance combination. |
-| Per-site design lookup (balanced vs. unbalanced) | `DesignSpec.for_site(site_name)` in `src/models.py` | **Never** read `design.n_items` / `design.n_runs` / `design.n_reps` directly when computing per-site quantities; always go through `design.for_site(site_name)`. |
-| Exact GLS contrast variance (paired, partially paired, unpaired) | `_pairwise_gls_contrast_variance_batch` in `src/power_analysis.py` | Shared by conditional power, assurance power, and Euler variance-budget decomposition. |
+| Balanced paired contrast variance | `_pairwise_contrast_variance_batch` in `src/power_analysis.py` | Shared by conditional power and assurance power. |
 | Run-sheet & Evaluation column contract | `("site", "item_id", "run_id", "replicate", "observed_value")` + Excel sheet `"Master_Run_Sheet"` | Owned jointly by `src/doe_generator.py`, `src/evaluation/reporting.py`, and `REQUIRED_COLUMNS` in `tost.py`/`bayesian_lmm.py`. Never rename one without updating all four. |
 | All Plotly figures | `src/plotting.py` | Keep `app.py` free of inline `go.Figure()` construction. |
 | Evaluation summary formatting | `format_effect_value` in `src/evaluation/reporting.py` | Use for consistent native vs. `% / GMR` formatting across UI and Markdown reports. |
@@ -60,14 +59,14 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 
 4. **Streamlit 1.68+ UI & Session-State Invariants (`app.py`):**
    - Use `width="stretch"` (not deprecated `use_container_width=True`).
-   - Whenever programmatically overwriting inputs that own explicit widget keys (`ui_n_*`, `ui_unbal_*`, `ui_design_unbalanced`), delete those keys from `st.session_state` before calling `st.rerun()`, or Streamlit will ignore the new `value=`.
+   - Whenever programmatically overwriting inputs that own explicit widget keys (`ui_n_*`), delete those keys from `st.session_state` before calling `st.rerun()`, or Streamlit will ignore the new `value=`.
 
 ---
 
 ## 4. Common Extension Playbooks
 
 - **Add a new statistical check or hyperparameter to planning & evaluation:**
-  1. Add field with backward-compatible default to `EquivalenceCriteria` in `src/models.py`.
+  1. Add field to `EquivalenceCriteria` in `src/models.py`.
   2. Wire into `src/power_analysis.py` (Tab 2) and `src/evaluation/{tost,bayesian_lmm}.py` (Tab 4).
   3. Expose widget in `app.py`, update `src/doe_generator.py` / `src/evaluation/reporting.py`, and add a unit test in `tests/`.
 - **Add a new diagnostic chart to Tab 2 or Tab 4:**

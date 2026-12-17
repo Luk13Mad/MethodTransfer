@@ -108,12 +108,12 @@ You only see **Conditional Power**—the probability of passing *if the true unk
         )
 
     with st.expander(
-        "🧭 Guide 5: \"Logistics constrains our experiment (1 day only, scarce lots, or unequal site capacities)\"",
+        "🧭 Guide 5: \"Logistics constrains our experiment (1 day only or scarce lots)\"",
         expanded=False,
     ):
         st.markdown(
             """
-Real labs rarely have unlimited material, instruments, or analyst time. Here is how to configure the planner for the three most common logistical bottlenecks:
+Real labs rarely have unlimited material, instruments, or analyst time. Here is how to configure the planner for the two most common logistical bottlenecks:
 
 **Scenario A — "We only have 1 day at the receiving lab (`Runs = 1`)"**
 - You *can* enter `Runs = 1` in Tab 2.
@@ -124,14 +124,9 @@ Real labs rarely have unlimited material, instruments, or analyst time. Here is 
 - *Lab workaround:* If you must finish in one calendar day, consider executing **2 independent calibrations, 2 instruments, or 2 analysts** on that day and logging them as `Run-01` and `Run-02` (`Runs = 2`).
 
 **Scenario B — "We only have 2 or 3 lots available to ship"**
-- Always select **Paired / Crossed (same lots at all sites)** so across-item variability cancels out.
+- All planned studies use **Balanced Paired** mode (same lots split across all sites) so across-item variability cancels out.
 - In Tab 2's **DoE Sample Size Search**, pin the **Items Range** slider to your exact cap (e.g., `3` to `3`) and sweep only **Runs** and **Replicates**.
 - Be cautious about `Site × Item Interaction`: with only 2–3 lots, any lot-dependent matrix effect will strongly limit power (see Guide 1).
-
-**Scenario C — "Site A already has plenty of capacity (or existing runs), while Site B/C is tightly constrained"**
-- Check **`Unbalanced / Site-Specific Design`** in Tab 2 and enter each site's exact logistical `(Items, Runs, Reps)`.
-- In **Paired** mode, if Site A tests 6 lots and Site B tests 4, `Lot-01` through `Lot-04` are paired across both sites and Site A's extra 2 lots are incorporated via exact GLS.
-- In the **DoE Sample Size Search**, select **`Optimize Receiving Site(s) only (keep Site A fixed)`** to find the smallest effort needed at Site B (and C) given Site A's fixed capacity.
             """
         )
 
@@ -182,13 +177,6 @@ Mean equivalence alone does *not* guarantee the receiving lab is as precise as t
             "If you run a sloppy, underpowered experiment with huge noise, a standard t-test gives $p > 0.05$—falsely "
             "rewarding poor precision with a 'no significant difference' verdict! Equivalence testing flips the burden of proof: "
             "you must actively prove with high confidence that the true difference lies *inside* $[-\\Delta, +\\Delta]$.",
-        ),
-        (
-            "Why does Paired mode give much higher power than Unpaired—and when must I use Unpaired?",
-            "In a **Paired** design, the exact same lots (`Lot-01`, `Lot-02`, …) are split and measured at every site, "
-            "so true lot-to-lot differences ($\\sigma_{\\text{item}}$) cancel out when subtracting Site A from Site B. "
-            "Use **Unpaired** only when samples cannot be shared across sites (e.g., destructive single-unit testing, "
-            "unstable samples that cannot be shipped, or independently manufactured local batches).",
         ),
         (
             "What is the difference between Crossed runs and Nested runs?",

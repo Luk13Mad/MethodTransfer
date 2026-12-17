@@ -27,24 +27,6 @@ def test_app_switches_to_three_way_and_relative_scale():
     assert len(at.metric) >= 4
 
 
-def test_app_unbalanced_mode_two_way_and_three_way():
-    at = AppTest.from_file(APP_PATH, default_timeout=25)
-    at.run()
-    assert not at.exception
-    at.checkbox(key="ui_design_unbalanced").set_value(True)
-    at.run()
-    assert not at.exception
-    at.number_input(key="ui_unbal_items_1").set_value(3)
-    at.number_input(key="ui_unbal_reps_1").set_value(1)
-    at.run()
-    assert not at.exception
-
-    at.sidebar.radio[0].set_value("Three-Way Parallel (A → B & C | Bayesian LMM)")
-    at.run()
-    assert not at.exception
-    assert at.number_input(key="ui_unbal_items_2") is not None
-
-
 def test_app_tab4_runs_two_way_tost_and_three_way_bayesian_lmm():
     at = AppTest.from_file(APP_PATH, default_timeout=30)
     at.run()

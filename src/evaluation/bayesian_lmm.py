@@ -16,7 +16,7 @@ CRITICAL RUNTIME & STATISTICAL INVARIANTS (DO NOT VIOLATE):
    `site_item`, and `run` random effects to avoid Neal's funnel divergences in small studies.
 4. Within-site SD priors (`run_sd`, `rep_sd`, `site_by_item_sd`) are scaled by `within_sd`
    (after centering by site×item), NOT total `y_sd`, so large lot-to-lot spread does not
-   over-inflate within-site Half-t_3 priors.
+   over-inflate within-site Half-t_4 priors.
 5. ArviZ 1.3+ API: Always pass `ci_prob=... / ci_kind="hdi"` to `az.summary` and `prob=...`
    to `az.hdi` (legacy `hdi_prob=` was removed in ArviZ 1.x).
 """
@@ -128,7 +128,6 @@ def _compute_ppc_summary(
 def _fit_three_way_pymc_lmm(
     df: pd.DataFrame,
     site_names: list[str],
-    pairing: str,
     prior_bias_sd: float,
     sd_prior_scale_multiplier: float = 1.5,
     pooled_residual_variance: bool = False,
@@ -154,23 +153,27 @@ def _fit_three_way_pymc_lmm(
     is_c = (site_idx == 2).astype(float)
 
     y_mean = float(np.mean(y))
-    y_sd = max(float(np.std(y, ddof=1)), 1e-4)
+    scale_floor = 1e-12 * max(abs(y_mean), 1.0)
+    y_sd = max(float(np.std(y, ddof=1)), scale_floor)
+    n_si_cells = int(df.groupby(["site", "item_id"]).ngroups)
     if df["item_id"].nunique() >= 2:
         si_centered = y - df.groupby(["site", "item_id"])["_y"].transform("mean").to_numpy(dtype=float)
-        if np.any(np.abs(si_centered) > 1e-12):
-            within_sd = max(float(np.std(si_centered, ddof=1)), 1e-4)
+        if n > n_si_cells and np.any(np.abs(si_centered) > scale_floor):
+            within_sd = max(float(np.sqrt(np.sum(si_centered ** 2) / float(n - n_si_cells))), scale_floor)
         else:
             # Remove BOTH site and item main effects so large site bias never inflates within_sd
             site_means_row = df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
             item_means_row = df.groupby("item_id")["_y"].transform("mean").to_numpy(dtype=float)
             two_way_resid = y - site_means_row - item_means_row + y_mean
-            within_sd = max(float(np.std(two_way_resid, ddof=1)), 1e-4)
+            df_tw = max(n - int(df["site"].nunique()) - int(df["item_id"].nunique()) + 1, 1)
+            within_sd = max(float(np.sqrt(np.sum(two_way_resid ** 2) / float(df_tw))), scale_floor)
     else:
         site_centered = y - df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
-        within_sd = max(float(np.std(site_centered, ddof=1)), 1e-4)
+        df_sc = max(n - int(df["site"].nunique()), 1)
+        within_sd = max(float(np.sqrt(np.sum(site_centered ** 2) / float(df_sc))), scale_floor)
 
     item_prior_scale = max(sd_prior_scale_multiplier, 1.5) * y_sd
-    within_prior_scale = sd_prior_scale_multiplier * max(within_sd, 0.1 * y_sd)
+    within_prior_scale = sd_prior_scale_multiplier * within_sd
 
     coords: dict[str, Any] = {"site": site_names, "obs_id": np.arange(n)}
     model_notes: list[str] = []
@@ -183,7 +186,23 @@ def _fit_three_way_pymc_lmm(
     item_site_counts = df.groupby("item_id")["site"].nunique()
     shared_items = item_site_counts[item_site_counts >= 2].index.tolist()
     si_codes, unique_si = pd.factorize(df["site"] + "__" + df["item_id"], sort=True)
-    has_si_re = pairing == "paired" and len(shared_items) >= 2 and n > len(unique_si) + 2
+    n_si_run_cells = int(df.groupby(["site", "item_id", "run_id"]).ngroups)
+    site_run_item_1to1 = all(
+        df.loc[site_masks[s_i], "run_id"].nunique() == df.loc[site_masks[s_i], "item_id"].nunique()
+        and df.loc[site_masks[s_i], "run_id"].nunique() >= 2
+        for s_i in range(3)
+    )
+    runs_collinear_with_si = (n_si_run_cells == len(unique_si)) and site_run_item_1to1
+    has_si_re = (
+        len(shared_items) >= 2
+        and n > len(unique_si) + 2
+        and not runs_collinear_with_si
+    )
+    if runs_collinear_with_si and len(shared_items) >= 2:
+        model_notes.append(
+            "Each (site, item) cell has a single unique run_id (nested R=1); site×item interaction "
+            "is collinear with per-site run effects and is absorbed into run_sd to keep the posterior identifiable."
+        )
     if has_si_re:
         coords["site_item"] = unique_si.tolist()
 
@@ -460,7 +479,6 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         fit = _fit_three_way_pymc_lmm(
             df=df,
             site_names=site_names,
-            pairing=plan.design.pairing,
             prior_bias_sd=eff_bias_prior,
             sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
             pooled_residual_variance=self.pooled_residual_variance,
@@ -524,6 +542,12 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             joint_in_rope_mask = in_rope if joint_in_rope_mask is None else (joint_in_rope_mask & in_rope)
             rope_prob = float(np.mean(in_rope))
             passed_mean = bool(rope_prob >= c.rope_prob_threshold)
+            if passed_mean and (hdi_lo < c.lower_margin or hdi_hi > c.upper_margin):
+                warnings.append(
+                    f"Note ({label}): P(δ ∈ ROPE) = {rope_prob:.2%} met the {c.rope_prob_threshold:.0%} "
+                    f"threshold while the two-sided {self.hdi_prob:.0%} HDI slightly extends past a margin "
+                    "(an expected asymmetry when posterior tail mass is concentrated on one side)."
+                )
 
             r_hat = _extract_scalar_stat(rhat_ds, var_name)
             ess_b = _extract_scalar_stat(ess_bulk_ds, var_name)
@@ -689,7 +713,7 @@ def run_prior_sensitivity_analysis(
     base_sd_mult = base_evaluator.sd_prior_scale_multiplier
     regimes = [
         ("Baseline (Planned Prior)", 1.0, base_sd_mult),
-        ("Wider / Skeptical for Equivalence (2.5× τ, 2.5× SD scale)", 2.5, max(base_sd_mult * 1.67, 2.5)),
+        ("Wider / Skeptical for Equivalence (2.5× τ, ~1.7× SD scale)", 2.5, max(base_sd_mult * 1.67, 2.5)),
         ("Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.7× SD scale)", 0.5, max(base_sd_mult * 0.7, 0.8)),
     ]
     rows: list[dict[str, Any]] = []

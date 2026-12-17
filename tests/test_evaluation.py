@@ -23,7 +23,6 @@ from src.models import (
     DesignSpec,
     EquivalenceCriteria,
     SharedUncertainty,
-    SiteDesignSpec,
     SiteUncertainty,
     TransferPlan,
     VarianceComponent,
@@ -33,8 +32,6 @@ from src.models import (
 def _make_plan(
     transfer_type: str = "two_way",
     scale: str = "absolute",
-    pairing: str = "paired",
-    unbalanced: bool = False,
     include_precision: bool = False,
     three_way_mode: str = "vs_reference",
 ) -> TransferPlan:
@@ -77,30 +74,12 @@ def _make_plan(
         precision_alpha=0.05,
         random_seed=42,
     )
-    if unbalanced:
-        sd_map = {
-            "Site A": SiteDesignSpec(n_items=5, n_runs=4, n_reps=2),
-            "Site B": SiteDesignSpec(n_items=4, n_runs=3, n_reps=2),
-        }
-        if transfer_type == "three_way":
-            sd_map["Site C"] = SiteDesignSpec(n_items=4, n_runs=3, n_reps=2)
-        design = DesignSpec(
-            n_items=5,
-            n_runs=4,
-            n_reps=2,
-            pairing=pairing,  # type: ignore[arg-type]
-            run_structure="crossed",
-            unbalanced=True,
-            site_designs=sd_map,
-        )
-    else:
-        design = DesignSpec(
-            n_items=4,
-            n_runs=4,
-            n_reps=2,
-            pairing=pairing,  # type: ignore[arg-type]
-            run_structure="crossed",
-        )
+    design = DesignSpec(
+        n_items=4,
+        n_runs=4,
+        n_reps=2,
+        run_structure="crossed",
+    )
 
     return TransferPlan.create(
         title="Eval Test Plan",
@@ -115,8 +94,8 @@ def _make_plan(
 
 
 def test_two_way_tost_exact_paired_t_reduction():
-    plan = _make_plan("two_way", scale="absolute", pairing="paired")
-    plan.design = DesignSpec(n_items=8, n_runs=1, n_reps=1, pairing="paired")
+    plan = _make_plan("two_way", scale="absolute")
+    plan.design = DesignSpec(n_items=8, n_runs=1, n_reps=1)
 
     rng = np.random.default_rng(7)
     lot_vals = 100.0 + rng.normal(0, 3.0, size=8)
@@ -144,9 +123,13 @@ def test_two_way_tost_exact_paired_t_reduction():
 
 
 def test_two_way_reml_tost_pass_fail_precision_and_log_scale():
-    # Pass case (unbalanced hierarchical + precision check)
-    plan = _make_plan("two_way", scale="absolute", unbalanced=True, include_precision=True)
+    # Pass case (hierarchical + precision check, with missing observations to verify missing-cell resilience)
+    plan = _make_plan("two_way", scale="absolute", include_precision=True)
+    plan.design = DesignSpec(n_items=4, n_runs=6, n_reps=2, run_structure="crossed")
     df_pass = simulate_completed_experiment(plan, true_bias_b=0.1, sd_multiplier_b=1.0, seed=101)
+    # Drop 2 rows at Site B to verify REML still handles missing observations cleanly
+    drop_idx = df_pass.index[df_pass["site"] == "Site B"][:2]
+    df_pass = df_pass.drop(index=drop_idx).reset_index(drop=True)
     ev = TwoWayTOSTEvaluator()
     res_pass = ev.evaluate(plan, df_pass)
     assert res_pass.passed_mean_all is True
@@ -174,24 +157,22 @@ def test_two_way_reml_tost_pass_fail_precision_and_log_scale():
     assert "TOST" in generate_evaluation_report_markdown(plan_log, res_log)
 
 
-def test_three_way_bayesian_lmm_convergence_pass_fail_and_unbalanced():
-    # 1. Unbalanced 3-way all-pairwise PASS + precision PASS via PyMC NUTS + ArviZ
+def test_three_way_bayesian_lmm_convergence_pass_fail_and_missing_cells():
+    # 1. Balanced 3-way all-pairwise PASS + precision PASS (with missing rows) via PyMC NUTS + ArviZ
     plan_3 = _make_plan(
         "three_way",
         scale="absolute",
-        unbalanced=True,
         include_precision=True,
         three_way_mode="all_pairwise",
     )
-    plan_3.design.site_designs = {
-        "Site A": SiteDesignSpec(n_items=5, n_runs=8, n_reps=2),
-        "Site B": SiteDesignSpec(n_items=4, n_runs=7, n_reps=2),
-        "Site C": SiteDesignSpec(n_items=4, n_runs=7, n_reps=2),
-    }
+    plan_3.design = DesignSpec(n_items=4, n_runs=7, n_reps=2, run_structure="crossed")
     plan_3.criteria.max_sd_ratio = 2.5
     df_pass = simulate_completed_experiment(
         plan_3, true_bias_b=0.1, true_bias_c=-0.1, sd_multiplier_b=1.0, sd_multiplier_c=1.0, seed=201
     )
+    # Drop a few rows at Site C to verify PyMC handles missing observations cleanly
+    drop_idx = df_pass.index[df_pass["site"] == "Site C"][:3]
+    df_pass = df_pass.drop(index=drop_idx).reset_index(drop=True)
     ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=400, n_draws=500, target_accept=0.92)
     res_pass = ev.evaluate(plan_3, df_pass)
 
@@ -320,8 +301,8 @@ def test_tost_log_scale_ip_df_and_nested_paired_t_reduction():
     )
 
     # 2. Nested R=1, K=1 (unique run_id per item) reduces cleanly to exact paired t-test
-    plan_nested = _make_plan("two_way", scale="absolute", pairing="paired")
-    plan_nested.design = DesignSpec(n_items=6, n_runs=1, n_reps=1, pairing="paired", run_structure="nested")
+    plan_nested = _make_plan("two_way", scale="absolute")
+    plan_nested.design = DesignSpec(n_items=6, n_runs=1, n_reps=1, run_structure="nested")
     df_nested = simulate_completed_experiment(plan_nested, true_bias_b=0.1, seed=88)
     res_nested = ev.evaluate(plan_nested, df_nested)
     assert res_nested.comparisons[0].df == 5.0
@@ -340,10 +321,51 @@ def test_three_way_single_run_injects_historical_prior_shift():
     for su in plan_r1.sites.values():
         su.run_sd = VarianceComponent(sd=0.8, df=15.0)
         su.rep_sd = VarianceComponent(sd=0.25, df=20.0)
-    plan_r1.design = DesignSpec(n_items=3, n_runs=1, n_reps=3, pairing="paired", run_structure="crossed")
+    plan_r1.design = DesignSpec(n_items=3, n_runs=1, n_reps=3, run_structure="crossed")
     df_r1 = simulate_completed_experiment(plan_r1, true_bias_b=2.0, true_bias_c=0.0, seed=404)
     ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=300, n_draws=400, run_ppc=False)
     res = ev.evaluate(plan_r1, df_r1)
     assert any("Injected the plan's historical Between-Run SD prior" in w for w in res.warnings)
     # Posterior SD for B vs A must reflect the historical run_sd (~sqrt(2)*0.8 ≈ 1.13), NOT tiny rep_sd/3 (~0.12)!
     assert res.comparisons[0].se_or_sd > 0.75
+
+
+def test_tost_collinear_and_unidentifiable_precision_guards():
+    """Verify REML omits collinear si_var on nested R=1 & missing-cell 1-obs/item, and blocks R=1,K=1 precision pass."""
+    ev = TwoWayTOSTEvaluator()
+
+    # 1. Exact paired-t (R=1, K=1) with precision check enabled must NOT fabricate sd_ratio = 1.0
+    plan_p = _make_plan("two_way", scale="absolute", include_precision=True)
+    plan_p.design = DesignSpec(n_items=10, n_runs=1, n_reps=1)
+    rng = np.random.default_rng(1)
+    lots = 100.0 + rng.normal(0, 3.0, size=10)
+    rows = []
+    for i in range(10):
+        rows.append({"site": "Site A", "item_id": f"L{i}", "run_id": "R1", "replicate": 1, "observed_value": lots[i] + rng.normal(0, 0.1)})
+        rows.append({"site": "Site B", "item_id": f"L{i}", "run_id": "R1", "replicate": 1, "observed_value": lots[i] + rng.normal(0, 1.0)})
+    res_p = ev.evaluate(plan_p, pd.DataFrame(rows))
+    assert res_p.passed_precision_all is False
+    assert math.isnan(res_p.comparisons[0].sd_ratio_estimate or 0.0)
+    assert any("unidentifiable" in w.lower() for w in res_p.warnings)
+
+    # 2. Nested R=1, K=2: si_var is collinear with per-site run_var and must be omitted
+    plan_n = _make_plan("two_way", scale="absolute", include_precision=True)
+    plan_n.design = DesignSpec(n_items=4, n_runs=1, n_reps=2, run_structure="nested")
+    df_n = simulate_completed_experiment(plan_n, seed=10)
+    res_n = ev.evaluate(plan_n, df_n)
+    assert res_n.variance_components["site_by_item_sd"] == 0.0
+    assert any("collinear" in w.lower() for w in res_n.warnings)
+
+    # 3. Missing data leaves Site A with 1 obs/item while Site B has 2x2: si_var collinear with rep_var_ref
+    plan_u = _make_plan("two_way", scale="absolute", include_precision=True)
+    plan_u.design = DesignSpec(n_items=4, n_runs=2, n_reps=2)
+    df_u = simulate_completed_experiment(plan_u, seed=11)
+    # Keep only Run-01 replicate 1 at Site A so Site A has 1 obs per item
+    mask_keep = (df_u["site"] != "Site A") | (
+        (df_u["run_id"] == df_u.loc[df_u["site"] == "Site A", "run_id"].iloc[0])
+        & (df_u["replicate"] == 1)
+    )
+    df_u_missing = df_u.loc[mask_keep].reset_index(drop=True)
+    res_u = ev.evaluate(plan_u, df_u_missing)
+    assert res_u.variance_components["site_by_item_sd"] == 0.0
+    assert any("collinear" in w.lower() for w in res_u.warnings)

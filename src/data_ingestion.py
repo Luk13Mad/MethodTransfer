@@ -79,10 +79,24 @@ def pool_variance_components(
     components: Iterable[VarianceComponent],
     source_label: str = "pooled",
 ) -> VarianceComponent:
-    """Pool multiple variance estimates using df-weighted sums of squares."""
-    valid = [c for c in components if c.df > 0]
-    if not valid:
+    """Pool multiple variance estimates using df-weighted sums of squares.
+
+    Excludes uninformative zero-variance placeholders (e.g., missing run column or 0% run share)
+    whenever at least one substantive estimate is present.
+    """
+    all_valid = [c for c in components if c.df > 0]
+    if not all_valid:
         return VarianceComponent(sd=0.0, df=1.0, source="manual")
+    _placeholder_prefixes = (
+        "No run column",
+        "Single-level data",
+        "Derived from IP (0%",
+    )
+    substantive = [
+        c for c in all_valid
+        if not (c.sd == 0.0 and c.notes.startswith(_placeholder_prefixes))
+    ]
+    valid = substantive if substantive else all_valid
     total_df = sum(c.df for c in valid)
     weighted_ss = sum(c.df * (c.sd ** 2) for c in valid)
     pooled_sd = math.sqrt(max(weighted_ss / total_df, 0.0))
@@ -646,7 +660,7 @@ def _estimate_single_site_components(
         run_vc = VarianceComponent(
             sd=0.0,
             df=1.0,
-            source="data",
+            source="manual",
             notes="No run column; within-item variability assigned to repeatability",
         )
         rep_vc = VarianceComponent(
@@ -663,7 +677,7 @@ def _estimate_single_site_components(
         run_vc = VarianceComponent(
             sd=0.0,
             df=1.0,
-            source="data",
+            source="manual",
             notes="Single-level data; total SD placed in repeatability",
         )
         rep_vc = VarianceComponent(

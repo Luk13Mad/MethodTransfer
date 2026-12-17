@@ -91,19 +91,17 @@ def _fit_two_way_reml_lmm(
     df: pd.DataFrame,
     site_ref: str,
     site_rec: str,
-    pairing: str,
     pooled_residual_variance: bool = False,
     planned_run_sds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Fit exact REML Linear Mixed Model for a 2-way transfer with Satterthwaite df.
+    """Fit exact REML Linear Mixed Model for a balanced paired 2-way transfer with Satterthwaite df.
 
     Model:
         y = mu_A + delta_B * I(site == B) + u_item + w_site_item + v_run(site) + eps(site)
 
     Identifiable random effects are determined automatically from the observed data structure.
     In the pure paired-differences case (1 obs per item per site), reduces exactly to the
-    paired t-test; in the pure unpaired case (no runs, 1 obs per item), reduces exactly to
-    Welch's two-sample t-test.
+    paired t-test.
     """
     y = df["_y"].to_numpy(dtype=float)
     n = len(y)
@@ -125,8 +123,7 @@ def _fit_two_way_reml_lmm(
     n_rec_rows = int((df["site"] == site_rec).sum())
 
     if (
-        pairing == "paired"
-        and len(shared_items) == len(all_items)
+        len(shared_items) == len(all_items)
         and len(shared_items) >= 2
         and (counts_per_si == 1).all()
         and (n_runs_ref <= 1 or n_runs_ref == n_ref_rows)
@@ -148,7 +145,9 @@ def _fit_two_way_reml_lmm(
             ]
         )
         resid = y - fitted
-        sd_item = float(np.std(item_means.to_numpy(), ddof=1)) if len(shared_items) > 1 else 0.0
+        # Unbiased across-item SD: Var((y_A + y_B)/2) = sigma_item^2 + 0.25 * Var(y_B - y_A)
+        var_item_net = max(float(np.var(item_means.to_numpy(), ddof=1)) - 0.25 * (sd_diff ** 2), 0.0) if len(shared_items) > 1 else 0.0
+        sd_item = math.sqrt(var_item_net)
         sd_rep = sd_diff / math.sqrt(2.0)
         paired_notes = ["Exact paired t-test reduction (1 observation per item per site)."]
         if planned_run_sds:
@@ -174,6 +173,7 @@ def _fit_two_way_reml_lmm(
             },
             "site_ip_sds": {site_ref: sd_rep, site_rec: sd_rep},
             "site_ip_dfs": {site_ref: df_satt, site_rec: df_satt},
+            "precision_identifiable": False,
             "fitted": fitted,
             "residuals": resid,
             "reml_converged": True,
@@ -193,13 +193,38 @@ def _fit_two_way_reml_lmm(
         comp_names.append("item_var")
         basis_mats.append(z_item @ z_item.T)
 
-    # 2. Site × Item interaction (identifiable if paired, >= 2 shared items, and replicates/runs within site×item cells)
+    # 2. Site × Item interaction (identifiable if paired, >= 2 shared items, and not collinear
+    #    with per-site residuals or 1-run-per-item nested runs: G_si = G_run_ref + G_run_rec).
     n_si_cells = df.groupby(["site", "item_id"]).ngroups
-    if pairing == "paired" and len(shared_items) >= 2 and n > n_si_cells + 1:
-        si_labels = (df["site"] + "__" + df["item_id"]).to_numpy()
-        z_si = _build_indicator_matrix(si_labels)
-        comp_names.append("si_var")
-        basis_mats.append(z_si @ z_si.T)
+    n_si_ref = int(df.loc[is_ref > 0.5, "item_id"].nunique())
+    n_si_rec = int(df.loc[is_rec > 0.5, "item_id"].nunique())
+    n_si_run_cells = df.groupby(["site", "item_id", "run_id"]).ngroups
+    runs_collinear_with_si = (
+        n_si_run_cells == n_si_cells
+        and n_runs_ref == n_si_ref
+        and n_runs_rec == n_si_rec
+        and n_runs_ref >= 2
+        and n_runs_rec >= 2
+    )
+    single_obs_per_cell_site = (not pooled_residual_variance) and (
+        n_ref_rows <= n_si_ref or n_rec_rows <= n_si_rec
+    )
+    if len(shared_items) >= 2 and n > n_si_cells + 1:
+        if runs_collinear_with_si:
+            model_notes.append(
+                "Each (site, item) cell has a single unique run_id (nested R=1); site×item interaction "
+                "is collinear with per-site run effects and is absorbed into run_sd to keep REML identifiable."
+            )
+        elif single_obs_per_cell_site:
+            model_notes.append(
+                "At least one site has only 1 observation per (site, item) cell; site×item interaction "
+                "is collinear with heteroscedastic residual variance and is omitted to keep REML identifiable."
+            )
+        else:
+            si_labels = (df["site"] + "__" + df["item_id"]).to_numpy()
+            z_si = _build_indicator_matrix(si_labels)
+            comp_names.append("si_var")
+            basis_mats.append(z_si @ z_si.T)
 
     # 3. Between-run random effects per site (identifiable if >= 2 distinct runs at that site & obs > runs)
     for s_tag, s_name, mask in [("ref", site_ref, is_ref), ("rec", site_rec, is_rec)]:
@@ -460,6 +485,7 @@ def _fit_two_way_reml_lmm(
             site_rec: math.sqrt(max(ip_var_rec, 0.0)),
         },
         "site_ip_dfs": site_ip_dfs,
+        "precision_identifiable": True,
         "fitted": fitted,
         "residuals": cond_resid,
         "reml_converged": bool(opt.success),
@@ -546,7 +572,6 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
             df=df,
             site_ref=site_ref,
             site_rec=site_rec,
-            pairing=plan.design.pairing,
             pooled_residual_variance=self.pooled_residual_variance,
             planned_run_sds=planned_run_sds,
         )
@@ -589,21 +614,31 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
         p_prec: float | None = None
         passed_prec: bool | None = None
         if c.include_precision_check:
-            sd_ref = fit["site_ip_sds"][site_ref]
-            sd_rec = fit["site_ip_sds"][site_rec]
-            df_ref = fit["site_ip_dfs"][site_ref]
-            df_rec = fit["site_ip_dfs"][site_rec]
-            if sd_ref > 0:
-                sd_ratio_est = sd_rec / sd_ref
-                f_ucb = float(stats.f.ppf(1.0 - c.precision_alpha, df_ref, df_rec))
-                sd_ratio_ucb = sd_ratio_est * math.sqrt(f_ucb)
-                p_prec = float(stats.f.cdf((sd_ratio_est / c.max_sd_ratio) ** 2, df_rec, df_ref))
-                passed_prec = bool(sd_ratio_ucb < c.max_sd_ratio)
+            if not fit.get("precision_identifiable", True):
+                warnings.append(
+                    "Precision comparability check failed/unidentifiable: with 1 observation per item per site "
+                    "in a 2-way paired study, individual site IP SDs cannot be separated from paired differences alone."
+                )
+                sd_ratio_est = float("nan")
+                sd_ratio_ucb = float("nan")
+                p_prec = 1.0
+                passed_prec = False
             else:
-                sd_ratio_est = float("inf") if sd_rec > 0 else 1.0
-                sd_ratio_ucb = sd_ratio_est
-                p_prec = 1.0 if sd_rec > 0 else 0.0
-                passed_prec = bool(sd_rec == 0)
+                sd_ref = fit["site_ip_sds"][site_ref]
+                sd_rec = fit["site_ip_sds"][site_rec]
+                df_ref = fit["site_ip_dfs"][site_ref]
+                df_rec = fit["site_ip_dfs"][site_rec]
+                if sd_ref > 0:
+                    sd_ratio_est = sd_rec / sd_ref
+                    f_ucb = float(stats.f.ppf(1.0 - c.precision_alpha, df_ref, df_rec))
+                    sd_ratio_ucb = sd_ratio_est * math.sqrt(f_ucb)
+                    p_prec = float(stats.f.cdf((sd_ratio_est / c.max_sd_ratio) ** 2, df_rec, df_ref))
+                    passed_prec = bool(sd_ratio_ucb < c.max_sd_ratio)
+                else:
+                    sd_ratio_est = float("inf") if sd_rec > 0 else 1.0
+                    sd_ratio_ucb = sd_ratio_est
+                    p_prec = 1.0 if sd_rec > 0 else 0.0
+                    passed_prec = bool(sd_rec == 0)
 
         comp = ComparisonOutcome(
             comparison=f"{site_rec} vs {site_ref}",
