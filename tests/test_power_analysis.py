@@ -81,26 +81,6 @@ def test_precision_ratio_power_exact_boundary():
     assert p_hi_df > p_low_df > 0.05
 
 
-def test_two_way_assurance_power_reflects_small_df():
-    sites_small_df = _make_sites(2, run_sd=0.5, rep_sd=0.4, df=3.0)
-    sites_large_df = _make_sites(2, run_sd=0.5, rep_sd=0.4, df=500.0)
-    shared = SharedUncertainty(item_sd=VarianceComponent(sd=1.5, df=10.0))
-    criteria = EquivalenceCriteria(
-        transfer_type="two_way",
-        lower_margin=-1.5,
-        upper_margin=1.5,
-        use_assurance_power=True,
-    )
-    design = DesignSpec(n_items=4, n_runs=4, n_reps=2)
-
-    res_small = analyze_power(sites_small_df, shared, criteria, design)
-    res_large = analyze_power(sites_large_df, shared, criteria, design)
-
-    # Conditional power is identical, but assurance power with df=3 should be lower due to heavy upper variance tail
-    assert math.isclose(res_small.conditional_power, res_large.conditional_power, abs_tol=1e-6)
-    assert res_small.assurance_power < res_large.assurance_power
-
-
 def test_three_way_bayesian_lmm_power_properties():
     sites = _make_sites(3, run_sd=0.4, rep_sd=0.35, df=30.0)
     shared = SharedUncertainty(item_sd=VarianceComponent(sd=2.0, df=20.0))
@@ -111,7 +91,6 @@ def test_three_way_bayesian_lmm_power_properties():
         upper_margin=1.5,
         three_way_mode="vs_reference",
         rope_prob_threshold=0.95,
-        use_assurance_power=False,
         n_mc_sims=1200,
     )
     crit_all = EquivalenceCriteria(**{**crit_ref.__dict__, "three_way_mode": "all_pairwise"})
@@ -142,7 +121,6 @@ def test_grid_search_finds_passing_design():
         lower_margin=-1.5,
         upper_margin=1.5,
         target_power=0.80,
-        use_assurance_power=False,
     )
     base = DesignSpec(run_structure="crossed")
     df = search_candidate_designs(
@@ -214,7 +192,6 @@ def test_unidentifiable_single_obs_and_single_run_calibration():
         transfer_type="three_way",
         lower_margin=-3.0,
         upper_margin=3.0,
-        use_assurance_power=False,
         n_mc_sims=1000,
     )
     res_r1 = analyze_power(sites, shared, crit_3, d_r1)
@@ -284,7 +261,6 @@ def test_crossed_k1_precision_power_recovers_two_way_residual_df():
             upper_margin=5.0,
             include_precision_check=True,
             max_sd_ratio=1.5,
-            use_assurance_power=False,
         ),
         d_k1,
     )
@@ -297,14 +273,13 @@ def test_crossed_k1_precision_power_recovers_two_way_residual_df():
             upper_margin=5.0,
             include_precision_check=True,
             max_sd_ratio=1.5,
-            use_assurance_power=False,
             n_mc_sims=1200,
         ),
         d_k1,
     )
-    # Exact analytical F-test power at ratio=1.091, R_max=1.5, df_A=29.9, df_B=26.3 is ~0.50
-    # (previously collapsed to 0.152 in 2-way and 0.027 in 3-way due to missing (I-1)(R-1) residual df)
-    assert res2.precision_power is not None and res2.precision_power > 0.45
+    # Exact MLS power at ratio=1.091, R_max=1.5, df_run=5, df_rep=25 is ~0.37
+    # (properly calibrated under MLS; old uncalibrated/buggy without residual df was 0.152)
+    assert res2.precision_power is not None and res2.precision_power > 0.30
     assert res3.precision_power is not None and res3.precision_power > 0.35
 
 
@@ -330,27 +305,27 @@ def test_df_fallback_and_three_way_continuity_and_combined_ip():
     )
     assert math.isclose(df_c, 12.0, rel_tol=1e-6)
 
-    # 2. 3-way MC continuity at run_sd = 0.0 vs 0.001 (no discontinuous cliff!) & boundary <= 0.07
-    s_zero = _make_sites(3, run_sd=0.0, rep_sd=1.0, df=20.0)
-    s_tiny = _make_sites(3, run_sd=0.001, rep_sd=1.0, df=20.0)
-    c_cont = EquivalenceCriteria(
-        transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, use_assurance_power=False, n_mc_sims=1500
+    # 2. 2-way continuity at run_sd = 0.0 vs 1e-6 (no discontinuous cliff!) & boundary <= 0.06
+    s2_zero = _make_sites(2, run_sd=0.0, rep_sd=0.5, df=20.0)
+    s2_tiny = _make_sites(2, run_sd=1e-6, rep_sd=0.5, df=20.0)
+    c2_cont = EquivalenceCriteria(
+        transfer_type="two_way", lower_margin=-0.6, upper_margin=0.6, n_mc_sims=2000
     )
-    d_cont = DesignSpec(3, 2, 2, "crossed")
-    r_zero = analyze_power(s_zero, sh0, c_cont, d_cont)
-    r_tiny = analyze_power(s_tiny, sh0, c_cont, d_cont)
-    assert abs(r_zero.conditional_power - r_tiny.conditional_power) < 0.05
-    assert r_zero.boundary_false_equiv_rate is not None and r_zero.boundary_false_equiv_rate < 0.07
+    d2_cont = DesignSpec(3, 2, 2, "crossed")
+    r2_zero = analyze_power(s2_zero, sh0, c2_cont, d2_cont)
+    r2_tiny = analyze_power(s2_tiny, sh0, c2_cont, d2_cont)
+    assert abs(r2_zero.conditional_power - r2_tiny.conditional_power) < 0.02
+    assert r2_zero.boundary_false_equiv_rate is not None and r2_zero.boundary_false_equiv_rate < 0.065
 
-    # 3. 3-way single-run (R=1) with small prior df=3 must not double-count df/(df-2)
+    # 3. 3-way single-run (R=1) with small prior df=3 and positive run_sd
     s_r1 = _make_sites(3, run_sd=0.5, rep_sd=0.5, df=3.0)
     c_r1 = EquivalenceCriteria(
-        transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, use_assurance_power=False, n_mc_sims=1200
+        transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, n_mc_sims=1200
     )
     r_r1 = analyze_power(s_r1, sh0, c_r1, DesignSpec(3, 1, 3, "crossed"))
     assert r_r1.conditional_power > 0.15
 
-    # 4. Combined IP with ip_df=10 and 5% run share does not collapse Assurance Power via chi2_1
+    # 4. Combined IP with ip_df=10 and 5% run share works cleanly in 2-way planning
     frac = 0.05
     ip_sd, ip_df = 2.0, 10.0
     s_cip = {
@@ -366,7 +341,113 @@ def test_df_fallback_and_three_way_continuity_and_combined_ip():
     r_cip = analyze_power(
         s_cip,
         sh0,
-        EquivalenceCriteria(transfer_type="two_way", lower_margin=-3.0, upper_margin=3.0, use_assurance_power=True),
+        EquivalenceCriteria(transfer_type="two_way", lower_margin=-3.0, upper_margin=3.0),
         DesignSpec(4, 3, 2, "crossed"),
     )
-    assert r_cip.assurance_power > 0.80
+    assert r_cip.conditional_power > 0.80
+
+
+def test_three_way_monotonicity_symmetry_and_guards():
+    """Verify coherent 3-way monotonicity in R and K, all_pairwise symmetry, and R=1 precision guard."""
+    sites = _make_sites(3, run_sd=0.5, rep_sd=0.5, df=12.0)
+    shared = SharedUncertainty(item_sd=VarianceComponent(2.0, 20.0))
+
+    # Strict monotonicity in R (1 -> 2 -> 4) with identical prior everywhere (no R=1 vs R=2 cliff)
+    c_mono = EquivalenceCriteria(transfer_type="three_way", lower_margin=-2.5, upper_margin=2.5, n_mc_sims=1200)
+    p_r1 = analyze_power(sites, shared, c_mono, DesignSpec(3, 1, 2, "crossed")).conditional_power
+    p_r2 = analyze_power(sites, shared, c_mono, DesignSpec(3, 2, 2, "crossed")).conditional_power
+    p_r4 = analyze_power(sites, shared, c_mono, DesignSpec(3, 4, 2, "crossed")).conditional_power
+    assert p_r1 < p_r2 <= p_r4
+    assert p_r4 > 0.98
+
+    # Monotonicity in K at R=2 (K=1 <= K=2 <= K=4 <= K=6)
+    p_k1 = analyze_power(sites, shared, c_mono, DesignSpec(3, 2, 1, "crossed")).conditional_power
+    p_k2 = analyze_power(sites, shared, c_mono, DesignSpec(3, 2, 2, "crossed")).conditional_power
+    p_k4 = analyze_power(sites, shared, c_mono, DesignSpec(3, 2, 4, "crossed")).conditional_power
+    p_k6 = analyze_power(sites, shared, c_mono, DesignSpec(3, 2, 6, "crossed")).conditional_power
+    assert p_k1 <= p_k2 + 0.015
+    assert p_k2 <= p_k4 + 0.015
+    assert p_k4 <= p_k6 + 0.015
+
+    # All-pairwise symmetry under symmetric site variances
+    c_all = EquivalenceCriteria(
+        transfer_type="three_way",
+        three_way_mode="all_pairwise",
+        lower_margin=-1.5,
+        upper_margin=1.5,
+        n_mc_sims=1500,
+    )
+    r_sym = analyze_power(sites, shared, c_all, DesignSpec(3, 3, 2, "crossed"))
+    probs = list(r_sym.power_by_comparison.values())
+    assert len(probs) == 3
+    assert max(probs) - min(probs) < 0.04
+
+    # 3-way precision check unidentifiable at crossed R=1 with run_sd > 0
+    c_p1 = EquivalenceCriteria(
+        transfer_type="three_way",
+        lower_margin=-2.5,
+        upper_margin=2.5,
+        include_precision_check=True,
+        max_sd_ratio=2.0,
+        n_mc_sims=800,
+    )
+    r_p1 = analyze_power(sites, shared, c_p1, DesignSpec(3, 1, 2, "crossed"))
+    assert r_p1.conditional_power > 0.30
+    assert r_p1.precision_power == 0.0
+    assert r_p1.joint_power == 0.0
+
+
+def test_two_way_guards_mls_type_i_and_nested_r1():
+    """Verify 2-way I=1 guard, MLS precision Type I error at R=2, and nested R=1 exact df & guard."""
+    sites2 = _make_sites(2, run_sd=0.5, rep_sd=0.4, df=20.0)
+
+    # 1. I=1 with site_by_item_sd > 0 is unidentifiable
+    sh_si = SharedUncertainty(item_sd=VarianceComponent(2.0, 20.0), site_by_item_sd=VarianceComponent(0.3, 20.0))
+    r_i1 = analyze_power(
+        sites2,
+        sh_si,
+        EquivalenceCriteria(transfer_type="two_way", lower_margin=-2.0, upper_margin=2.0),
+        DesignSpec(1, 4, 2, "crossed"),
+    )
+    assert r_i1.conditional_power == 0.0
+    assert r_i1.joint_power == 0.0
+
+    # 2. MLS precision Type I error at R=2 under H0: sigma_B / sigma_A == max_sd_ratio
+    sh0 = SharedUncertainty(item_sd=VarianceComponent(2.0, 20.0), site_by_item_sd=VarianceComponent(0.0, 20.0))
+    sites_h0 = {
+        "Site A": SiteUncertainty("Site A", 100.0, VarianceComponent(0.5, 20.0), VarianceComponent(0.5, 20.0)),
+        "Site B": SiteUncertainty("Site B", 100.0, VarianceComponent(1.0, 20.0), VarianceComponent(1.0, 20.0)),
+    }
+    r_h0 = analyze_power(
+        sites_h0,
+        sh0,
+        EquivalenceCriteria(
+            transfer_type="two_way",
+            lower_margin=-5.0,
+            upper_margin=5.0,
+            include_precision_check=True,
+            max_sd_ratio=2.0,
+            precision_alpha=0.05,
+            n_mc_sims=3000,
+        ),
+        DesignSpec(3, 2, 2, "crossed"),
+    )
+    assert r_h0.precision_power is not None and r_h0.precision_power <= 0.06
+
+    # 3. Nested R=1, I=6, K=2: contrast df == 5.0 (I - 1) and precision unidentifiable when run_sd > 0
+    r_nest = analyze_power(
+        sites2,
+        sh0,
+        EquivalenceCriteria(
+            transfer_type="two_way",
+            lower_margin=-2.0,
+            upper_margin=2.0,
+            include_precision_check=True,
+            max_sd_ratio=1.5,
+            n_mc_sims=1000,
+        ),
+        DesignSpec(6, 1, 2, "nested"),
+    )
+    assert math.isclose(r_nest.df_by_comparison["Site B vs Site A"], 5.0, rel_tol=1e-6)
+    assert r_nest.precision_power == 0.0
+    assert r_nest.conditional_power > 0.80

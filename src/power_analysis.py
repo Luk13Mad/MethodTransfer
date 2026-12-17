@@ -1,14 +1,14 @@
 """Power analysis engine for Two-Way (TOST) and Three-Way (Bayesian LMM ROPE) method transfers.
 
 ARCHITECTURAL ROLE (Step 1 Planning Engine — pure NumPy/SciPy, no Streamlit/PyMC):
-- Owns all prospective sample-size, power, assurance, precision-power, operating-characteristic,
+- Owns all prospective sample-size, power, precision-power, operating-characteristic,
   DoE grid-search, and contrast variance-budget calculations for balanced paired designs.
 - MUST NOT import `pymc` or `streamlit`. Interactive sliders and grid searches evaluate hundreds
   to thousands of candidate designs per click and require sub-second latency.
 
 CRITICAL PERFORMANCE & STATISTICAL INVARIANTS:
 1. Exact TOST quadrature (`exact_tost_power_batch`): Uses 64-point vectorized Gauss-Legendre
-   quadrature over the active chi-square support (< 1 ms for 500 Assurance Power draws).
+   quadrature over the active chi-square support (< 1 ms for vectorized batches).
    DO NOT revert to scalar `scipy.integrate.quad` loops, which caused > 25 s Streamlit stalls.
 2. Exact balanced paired contrast variance (`_pairwise_contrast_variance_batch`):
    Because all sites share the same items in balanced counts, across-item variance `item_sd^2`
@@ -29,7 +29,7 @@ from typing import Iterable
 
 import numpy as np
 import pandas as pd
-from scipy import special, stats
+from scipy import optimize, special, stats
 
 from src.models import (
     DesignSpec,
@@ -77,6 +77,9 @@ def _site_ip_df_batch(
     """Vectorized Satterthwaite df for site intermediate precision variance (v_run + v_rep)."""
     df_run_exp, df_rep_exp, m_per_run = _site_residual_and_run_df(design)
     var_ip = v_run + v_rep
+    if design.run_structure == "nested" and design.n_runs == 1:
+        # Nested R=1 assigns 1 run per item: if v_run > 0, single-site IP variance is confounded with items
+        return np.where(v_run > 0, 1.0, max(df_rep_exp, 1.0))
     if df_run_exp > 0 and df_rep_exp > 0:
         c1 = 1.0 / m_per_run
         c2 = 1.0 - c1
@@ -214,8 +217,8 @@ def _pairwise_contrast_df_batch(
     df_e_safe = df_rep_s if df_rep_s > 0 else float(max(int(obs_s) - n_items, 1))
 
     if design.run_structure == "nested":
-        # In nested paired designs, item differences d_i = ybar_Bi - ybar_Ai already absorb
-        # nested runs and reps: Var(d_i)/I = M_si on exact df = I - 1 whenever s_si > 0!
+        # In nested paired designs, item differences d_i = ybar_Bi - ybar_Ai absorb
+        # site×item AND (when R=1) nested run variance across the I shared items on df = I - 1.
         m_si_tot = (
             (2.0 * v_si) / float(n_items)
             + (v_run_a + v_run_b) / float(n_items * n_runs)
@@ -236,7 +239,8 @@ def _pairwise_contrast_df_batch(
             (m_rb ** 2) / max(df_run_s, 1.0),
             (m_eb ** 2) / df_e_safe,
         )
-        denom = np.where(has_si, (m_si_tot ** 2) / df_si, d_no_si_a + d_no_si_b)
+        nested_item_level = has_si | ((n_runs == 1) & (n_items >= 2) & ((v_run_a > 0) | (v_run_b > 0)))
+        denom = np.where(nested_item_level, (m_si_tot ** 2) / df_si, d_no_si_a + d_no_si_b)
     else:
         # Crossed paired exact independent-MS linear combination:
         #   Var(delta_hat) = E[M_rA + M_rB + M_si - M_eA - M_eB]
@@ -518,6 +522,127 @@ def exact_tost_power(
     )
 
 
+def compute_mls_variance_ratio_ucb_sq(
+    num_terms: list[tuple[float | np.ndarray, float]],
+    den_terms: list[tuple[float | np.ndarray, float]],
+    alpha: float = 0.05,
+) -> np.ndarray | float:
+    """Modified Large Sample (Burdick & Graybill / Ting et al., 1990) UCB on a variance ratio.
+
+    Computes the one-sided (1 - alpha) upper confidence bound on
+        theta_num / theta_den = (sum_i c_{1,i} E[MS_{1,i}]) / (sum_j c_{2,j} E[MS_{2,j}])
+    where each tuple in `num_terms` is (a_i = c_{1,i} * MS_{1,i}, df_i) and each tuple in
+    `den_terms` is (b_j = c_{2,j} * MS_{2,j}, df_j). Supports both scalar floats and vectorized
+    1D NumPy arrays. Reduces to the exact single F-test when both lists have length 1.
+    """
+    a_vals = [t[0] for t in num_terms]
+    df_a = [float(max(t[1], 1.0)) for t in num_terms]
+    b_vals = [t[0] for t in den_terms]
+    df_b = [float(max(t[1], 1.0)) for t in den_terms]
+
+    sum_a = sum(a_vals)
+    sum_b = sum(b_vals)
+
+    if len(a_vals) == 1 and len(b_vals) == 1:
+        f_ucb = float(stats.f.ppf(1.0 - alpha, df_b[0], df_a[0]))
+        return (a_vals[0] / np.maximum(b_vals[0], 1e-30)) * f_ucb
+
+    h_list = [d / float(stats.chi2.ppf(alpha, d)) - 1.0 for d in df_a]
+    g_list = [1.0 - d / float(stats.chi2.ppf(1.0 - alpha, d)) for d in df_b]
+
+    q2 = (sum_b ** 2) - sum((g ** 2) * (bt ** 2) for g, bt in zip(g_list, b_vals))
+    q0 = (sum_a ** 2) - sum((h ** 2) * (at ** 2) for h, at in zip(h_list, a_vals))
+
+    cross = 0.0
+    for hi, di, at in zip(h_list, df_a, a_vals):
+        for gj, dj, bt in zip(g_list, df_b, b_vals):
+            f_ij = float(stats.f.ppf(1.0 - alpha, dj, di))
+            h_ij = ((f_ij - 1.0) ** 2 - (hi ** 2) - (gj ** 2) * (f_ij ** 2)) / f_ij
+            cross = cross + h_ij * at * bt
+
+    q1 = 2.0 * sum_a * sum_b + cross
+    disc = np.maximum(q1 ** 2 - 4.0 * q2 * q0, 0.0)
+    return (q1 + np.sqrt(disc)) / np.maximum(2.0 * q2, 1e-30)
+
+
+def compute_mls_precision_test(
+    num_terms: list[tuple[float, float]],
+    den_terms: list[tuple[float, float]],
+    max_sd_ratio: float,
+    alpha: float = 0.05,
+) -> tuple[float, float, float, bool]:
+    """Evaluate Burdick-Graybill MLS precision ratio test H0: sigma_rec / sigma_ref >= R_max.
+
+    Returns:
+        (sd_ratio_est, sd_ratio_ucb, p_prec, passed_prec)
+    """
+    var_rec = max(sum(float(a) for a, _ in num_terms), 0.0)
+    var_ref = max(sum(float(b) for b, _ in den_terms), 0.0)
+    if var_ref <= 0.0:
+        est = float("inf") if var_rec > 0.0 else 1.0
+        ucb = est
+        p_val = 1.0 if var_rec > 0.0 else 0.0
+        return est, ucb, p_val, bool(var_rec == 0.0)
+
+    sd_ratio_est = math.sqrt(var_rec / var_ref)
+    if var_rec <= 0.0:
+        return 0.0, 0.0, 0.0, True
+
+    if len(num_terms) == 1 and len(den_terms) == 1:
+        df_a = float(max(num_terms[0][1], 1.0))
+        df_b = float(max(den_terms[0][1], 1.0))
+        f_ucb = float(stats.f.ppf(1.0 - alpha, df_b, df_a))
+        sd_ratio_ucb = sd_ratio_est * math.sqrt(f_ucb)
+        p_prec = float(stats.f.cdf((sd_ratio_est / max_sd_ratio) ** 2, df_a, df_b))
+        return sd_ratio_est, sd_ratio_ucb, p_prec, bool(sd_ratio_ucb < max_sd_ratio)
+
+    ucb_sq = float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, alpha))
+    sd_ratio_ucb = math.sqrt(max(ucb_sq, 0.0))
+    passed_prec = bool(sd_ratio_ucb < max_sd_ratio)
+
+    r_sq_max = max_sd_ratio ** 2
+    min_df_b = min(float(max(df_j, 1.0)) for _, df_j in den_terms)
+    min_df_a = min(float(max(df_i, 1.0)) for _, df_i in num_terms)
+    alpha_cap = 0.25 if min_df_b < 2.0 else 0.49
+    beta_cap = 0.25 if min_df_a < 2.0 else 0.49
+
+    if float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, alpha_cap)) < r_sq_max:
+        if float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, 1e-12)) <= r_sq_max:
+            p_prec = 1e-12
+        else:
+            p_prec = float(
+                optimize.brentq(
+                    lambda a: float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, a)) - r_sq_max,
+                    1e-12,
+                    alpha_cap,
+                    xtol=1e-9,
+                )
+            )
+    elif 1.0 / max(float(compute_mls_variance_ratio_ucb_sq(den_terms, num_terms, beta_cap)), 1e-30) > r_sq_max:
+        if 1.0 / max(float(compute_mls_variance_ratio_ucb_sq(den_terms, num_terms, 1e-12)), 1e-30) >= r_sq_max:
+            p_prec = 1.0 - 1e-12
+        else:
+            beta_star = float(
+                optimize.brentq(
+                    lambda b: 1.0 / max(float(compute_mls_variance_ratio_ucb_sq(den_terms, num_terms, b)), 1e-30)
+                    - r_sq_max,
+                    1e-12,
+                    beta_cap,
+                    xtol=1e-9,
+                )
+            )
+            p_prec = 1.0 - beta_star
+    else:
+        df_num_eff = (var_rec ** 2) / max(sum((a ** 2) / max(df_i, 1.0) for a, df_i in num_terms), 1e-30)
+        df_den_eff = (var_ref ** 2) / max(sum((b ** 2) / max(df_j, 1.0) for b, df_j in den_terms), 1e-30)
+        p_satt = float(stats.f.cdf((sd_ratio_est / max_sd_ratio) ** 2, df_num_eff, df_den_eff))
+        lo_p = min(alpha_cap, 1.0 - beta_cap)
+        hi_p = max(alpha_cap, 1.0 - beta_cap)
+        p_prec = float(np.clip(p_satt, lo_p, hi_p))
+
+    return sd_ratio_est, sd_ratio_ucb, p_prec, passed_prec
+
+
 def precision_ratio_power(
     sd_ref: float,
     sd_rec: float,
@@ -526,14 +651,7 @@ def precision_ratio_power(
     max_sd_ratio: float,
     alpha: float = 0.05,
 ) -> float:
-    """Exact power of one-sided F-test for H0: sigma_rec / sigma_ref >= max_sd_ratio.
-
-    Math: Under H0 boundary (sigma_rec/sigma_ref = R_max), (s_rec^2 / s_ref^2) / R_max^2 ~ F(df_rec, df_ref).
-    We reject H0 when observed ratio is sufficiently small:
-        s_rec^2 / s_ref^2 < R_max^2 * F_{alpha}(df_rec, df_ref).
-    Under true ratio r = sigma_rec / sigma_ref, (s_rec^2 / s_ref^2) / r^2 ~ F(df_rec, df_ref), so:
-        Power = F_cdf((R_max / r)^2 * F_{alpha}(df_rec, df_ref) | df_rec, df_ref).
-    """
+    """Exact power of one-sided F-test for H0: sigma_rec / sigma_ref >= max_sd_ratio."""
     if max_sd_ratio <= 0:
         return 0.0
     if sd_ref <= 0 and sd_rec <= 0:
@@ -548,102 +666,196 @@ def precision_ratio_power(
     return float(np.clip(stats.f.cdf(threshold, df_rec, df_ref), 0.0, 1.0))
 
 
-def _sample_prior_sds(
-    sd: float,
-    df: float,
-    n_draws: int,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    """Draw true SDs from Scaled-Inv-Chi2(df, sd^2) posterior given historical (sd, df).
+def _simulate_two_way_reml_and_mls(
+    site_a: SiteUncertainty,
+    site_b: SiteUncertainty,
+    shared: SharedUncertainty,
+    design: DesignSpec,
+    lower_margin: float,
+    upper_margin: float,
+    bias_b: float,
+    alpha: float,
+    include_precision_check: bool,
+    max_sd_ratio: float,
+    precision_alpha: float,
+    precision_identifiable: bool,
+    n_sims: int,
+    seed: int,
+) -> tuple[float, float, float | None, float]:
+    """Vectorized orthogonal-MS REML-analog TOST + MLS precision simulation for balanced paired 2-way designs."""
+    rng = np.random.default_rng(seed)
+    ni, nr, nk = design.n_items, design.n_runs, design.n_reps
+    n_obs = float(design.observations_per_site)
+    df_run, df_rep, m_run = _site_residual_and_run_df(design)
+    r_eff = float(_effective_run_divisor(design))
+    nested_r1 = (design.run_structure == "nested") and (nr == 1) and (ni >= 2)
+    has_si_mod = (ni >= 2) and (nr * nk >= 2) and (not nested_r1)
+    df_si = float(max(ni - 1, 1))
 
-    Math (O'Hagan et al., 2005 — Assurance Power):
-      Given historical sample variance s0^2 on nu = df degrees of freedom (nu * s0^2 / sigma^2 ~ chi2_nu),
-      under a Jeffreys reference prior p(sigma^2) proportional to 1/sigma^2 the posterior is:
-          sigma^2 | s0^2  ~  nu * s0^2 / chi2_nu   =>   sigma = s0 * sqrt(nu / X),  X ~ chi2_nu.
-      Stratified uniform quantiles u_k in ((k-1)/M, k/M) give unbiased low-variance MC integration.
-    """
-    if sd <= 0:
-        return np.zeros(n_draws, dtype=float)
-    if df >= 1000:
-        return np.full(n_draws, sd, dtype=float)
-    u = (np.arange(n_draws) + rng.uniform(0.0, 1.0, size=n_draws)) / n_draws
-    rng.shuffle(u)
-    u = np.clip(u, 1e-6, 1.0 - 1e-6)
-    chi2_draws = stats.chi2.ppf(u, df)
-    return sd * np.sqrt(df / chi2_draws)
+    s_run_a, s_rep_a = site_a.run_sd.sd, site_a.rep_sd.sd
+    s_run_b, s_rep_b = site_b.run_sd.sd, site_b.rep_sd.sd
+    s_si = shared.site_by_item_sd.sd
 
+    if design.run_structure == "crossed":
+        v_true = (
+            (2.0 * s_si ** 2) / float(ni)
+            + (s_run_a ** 2 + s_run_b ** 2) / float(nr)
+            + (s_rep_a ** 2 + s_rep_b ** 2) / n_obs
+        )
+        within_item_true = (s_rep_a ** 2 + s_rep_b ** 2) / float(nr * nk)
+    else:
+        v_true = (
+            (2.0 * s_si ** 2) / float(ni)
+            + (s_run_a ** 2 + s_run_b ** 2) / float(ni * nr)
+            + (s_rep_a ** 2 + s_rep_b ** 2) / n_obs
+        )
+        within_item_true = (s_run_a ** 2 + s_run_b ** 2) / float(nr) + (s_rep_a ** 2 + s_rep_b ** 2) / float(nr * nk)
 
-def _sample_site_prior_sds(
-    sites_list: list[SiteUncertainty],
-    n_draws: int,
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Sample correlated prior (run_sd, rep_sd) draws across sites for Assurance Power.
+    if v_true <= 1e-18:
+        in_mean = float(lower_margin < bias_b < upper_margin)
+        prec_ok = 1.0 if include_precision_check and precision_identifiable else (0.0 if include_precision_check else None)
+        joint_ok = in_mean * (prec_ok if prec_ok is not None else 1.0)
+        return in_mean, 0.0, prec_ok, joint_ok
 
-    Sites with `source == "copied"` share the reference site's method-level variance draw
-    (scaled by inflation) plus independent receiving-site relative epistemic uncertainty
-    matched to the copied site's df, preventing artificial df multiplication across sites
-    while still accounting for unknown receiving-site precision when Site A has huge df.
-    """
-    n_sites = len(sites_list)
-    run_out = np.zeros((n_sites, n_draws), dtype=float)
-    rep_out = np.zeros((n_sites, n_draws), dtype=float)
-    by_name_idx = {s.site_name: i for i, s in enumerate(sites_list)}
-
-    # Pass 1: Draw all non-copied sites (and reference site 0) independently
-    for idx, s in enumerate(sites_list):
-        if idx == 0 or s.source != "copied":
-            # If derived from a single Combined Intermediate Precision entry (with ip_df_override),
-            # draw total IP SD once on ip_df_override and split by the assumed variance shares so
-            # small run-variance fractions never create artificial infinite-mean Inv-chi2_1 tails.
-            is_combined_ip = (
-                s.ip_df_override is not None
-                and s.ip_df_override > 0
-                and s.run_sd.notes.startswith("Derived from IP")
-                and s.rep_sd.notes.startswith("Derived from IP")
-            )
-            if is_combined_ip and s.intermediate_precision_sd > 0:
-                ip_sd_0 = s.intermediate_precision_sd
-                ip_draws = _sample_prior_sds(ip_sd_0, float(s.ip_df_override), n_draws, rng)
-                run_out[idx] = ip_draws * (s.run_sd.sd / ip_sd_0)
-                rep_out[idx] = ip_draws * (s.rep_sd.sd / ip_sd_0)
+    def _run_batch(true_delta: float, sim_rng: np.random.Generator, m_sims: int) -> tuple[np.ndarray, np.ndarray | None]:
+        delta_hat = sim_rng.normal(true_delta, math.sqrt(v_true), size=m_sims)
+        ms_rep = []
+        ms_run = []
+        for sr, sp in [(s_run_a, s_rep_a), (s_run_b, s_rep_b)]:
+            rep_s = (sp ** 2) * sim_rng.chisquare(df_rep, size=m_sims) / df_rep if df_rep > 0 else np.zeros(m_sims)
+            if df_run > 0:
+                run_s = (m_run * (sr ** 2) + sp ** 2) * sim_rng.chisquare(df_run, size=m_sims) / df_run
             else:
-                run_out[idx] = _sample_prior_sds(s.run_sd.sd, s.run_sd.df, n_draws, rng)
-                rep_out[idx] = _sample_prior_sds(s.rep_sd.sd, s.rep_sd.df, n_draws, rng)
+                run_s = rep_s.copy()
+            ms_rep.append(rep_s)
+            ms_run.append(run_s)
 
-    # Pass 2: Draw copied sites correlated with their parent reference site
-    for idx, s in enumerate(sites_list):
-        if idx == 0 or s.source != "copied":
-            continue
-        parent_idx = by_name_idx.get(s.copied_from_site, 0) if s.copied_from_site else 0
-        parent = sites_list[parent_idx]
+        if ni >= 2 and (has_si_mod or nested_r1):
+            ms_si = (2.0 * (s_si ** 2) + within_item_true) * sim_rng.chisquare(df_si, size=m_sims) / df_si
+        else:
+            ms_si = np.zeros(m_sims, dtype=float)
 
-        for arr_out, comp, parent_comp in [
-            (run_out, s.run_sd, parent.run_sd),
-            (rep_out, s.rep_sd, parent.rep_sd),
-        ]:
-            if comp.sd <= 0:
-                arr_out[idx] = np.zeros(n_draws, dtype=float)
-                continue
-            if parent_comp.sd > 0:
-                ratio_scale = comp.sd / parent_comp.sd
-                base = arr_out[parent_idx] * ratio_scale
-                # Add independent receiving-site epistemic spread when an explicit copied_from_site
-                # link with finite receiving-site certainty df is present (zero-median log-normal
-                # perturbation with Var(ln rel) = 1 / (2 * df), matching chi2_df log-SD variance).
-                if s.copied_from_site is not None and comp.df < 1000:
-                    sigma_log_rel = 1.0 / math.sqrt(2.0 * max(comp.df, 1.0))
-                    u = (np.arange(n_draws) + rng.uniform(0.0, 1.0, size=n_draws)) / n_draws
-                    rng.shuffle(u)
-                    u = np.clip(u, 1e-6, 1.0 - 1e-6)
-                    rel_mult = np.exp(stats.norm.ppf(u) * sigma_log_rel)
-                    arr_out[idx] = base * rel_mult
+        if nested_r1 and nk >= 2:
+            # Nested R=1, I>=2, K>=2: Tab 4 REML omits collinear si_var and fits per-site run_var
+            # from the I-1 item contrasts vs within-cell ms_rep (collapsing to pooled df if MS_si <= within).
+            within_nested_rep = (ms_rep[0] + ms_rep[1]) / float(nk)
+            active_nested_run = ms_si > within_nested_rep
+            df_pool_nested = df_si + 2.0 * df_rep
+            v_pool_nested = (df_si * ms_si + df_rep * (ms_rep[0] + ms_rep[1]) / float(nk)) / df_pool_nested
+            v_hat_tot = np.where(active_nested_run, ms_si / float(ni), v_pool_nested / float(ni))
+            df_hat = np.where(active_nested_run, df_si, df_pool_nested)
+        else:
+            v_run_hat = [np.zeros(m_sims, dtype=float), np.zeros(m_sims, dtype=float)]
+            v_rep_hat = [np.zeros(m_sims, dtype=float), np.zeros(m_sims, dtype=float)]
+            df_site_m = [np.zeros(m_sims, dtype=float), np.zeros(m_sims, dtype=float)]
+            within_item_hat = np.zeros(m_sims, dtype=float)
+
+            for s in range(2):
+                if df_run > 0 and df_rep > 0:
+                    active_run = ms_run[s] > ms_rep[s]
+                    v_run_hat[s] = np.where(active_run, (ms_run[s] - ms_rep[s]) / m_run, 0.0)
+                    v_rep_hat[s] = np.where(
+                        active_run,
+                        ms_rep[s],
+                        (df_run * ms_run[s] + df_rep * ms_rep[s]) / (df_run + df_rep),
+                    )
+                    df_site_m[s] = np.where(active_run, df_run, df_run + df_rep)
+                elif df_run > 0:
+                    v_run_hat[s] = ms_run[s] / m_run
+                    v_rep_hat[s] = np.zeros(m_sims, dtype=float)
+                    df_site_m[s] = np.full(m_sims, df_run, dtype=float)
                 else:
-                    arr_out[idx] = base
-            else:
-                arr_out[idx] = _sample_prior_sds(comp.sd, comp.df, n_draws, rng)
+                    v_rep_hat[s] = ms_rep[s]
+                    df_site_m[s] = np.full(m_sims, max(df_rep, 1.0), dtype=float)
 
-    return run_out.T, rep_out.T  # (n_draws, n_sites)
+                if design.run_structure == "crossed":
+                    within_item_hat += v_rep_hat[s] / float(nr * nk)
+                else:
+                    within_item_hat += v_run_hat[s] / float(nr) + v_rep_hat[s] / float(nr * nk)
+
+            if has_si_mod:
+                active_si = ms_si > within_item_hat
+                v_si_hat = np.where(active_si, 0.5 * (ms_si - within_item_hat), 0.0)
+                v_si_term = (2.0 * v_si_hat) / float(ni)
+            else:
+                active_si = np.zeros(m_sims, dtype=bool)
+                v_si_term = np.zeros(m_sims, dtype=float)
+
+            v_s_part = [v_run_hat[s] / r_eff + v_rep_hat[s] / n_obs for s in range(2)]
+            v_hat_tot = np.maximum(v_s_part[0] + v_s_part[1] + v_si_term, 1e-18)
+
+            den_exact = np.where(active_si, ((ms_si / float(ni)) ** 2) / df_si, 0.0)
+            for s in range(2):
+                if design.run_structure == "crossed":
+                    if df_run > 0 and df_rep > 0:
+                        c_si_run_active = ((ms_run[s] / n_obs) ** 2) / df_run + ((v_rep_hat[s] / n_obs) ** 2) / df_rep
+                        den_s = np.where(
+                            active_si,
+                            np.where(ms_run[s] > ms_rep[s], c_si_run_active, 0.0),
+                            (v_s_part[s] ** 2) / df_site_m[s],
+                        )
+                    else:
+                        c_si_k1 = ((ms_run[s] / n_obs) ** 2) / max(df_run, 1.0)
+                        den_s = np.where(active_si, c_si_k1 if df_run > 0 else 0.0, (v_s_part[s] ** 2) / df_site_m[s])
+                else:
+                    den_s = np.where(active_si, 0.0, (v_s_part[s] ** 2) / df_site_m[s])
+                den_exact = den_exact + den_s
+
+            max_df = float(max(2 * design.observations_per_site - 2, 1))
+            df_hat = np.clip((v_hat_tot ** 2) / np.maximum(den_exact, 1e-30), 1.0, max_df)
+
+        se_hat = np.sqrt(np.maximum(v_hat_tot, 1e-18))
+        t_crit = stats.t.ppf(1.0 - alpha, df_hat)
+        pass_m = ((delta_hat - t_crit * se_hat) > lower_margin) & ((delta_hat + t_crit * se_hat) < upper_margin)
+
+        pass_p: np.ndarray | None = None
+        if include_precision_check:
+            if not precision_identifiable:
+                pass_p = np.zeros(m_sims, dtype=bool)
+            elif df_run > 0 and df_rep > 0:
+                c1 = 1.0 / m_run
+                c2 = 1.0 - c1
+                ucb_sq = compute_mls_variance_ratio_ucb_sq(
+                    num_terms=[(c1 * ms_run[1], df_run), (c2 * ms_rep[1], df_rep)],
+                    den_terms=[(c1 * ms_run[0], df_run), (c2 * ms_rep[0], df_rep)],
+                    alpha=precision_alpha,
+                )
+                pass_p = np.asarray(ucb_sq < (max_sd_ratio ** 2), dtype=bool)
+            elif df_run > 0:
+                ucb_sq = compute_mls_variance_ratio_ucb_sq(
+                    num_terms=[(ms_run[1], df_run)],
+                    den_terms=[(ms_run[0], df_run)],
+                    alpha=precision_alpha,
+                )
+                pass_p = np.asarray(ucb_sq < (max_sd_ratio ** 2), dtype=bool)
+            elif df_rep > 0:
+                ucb_sq = compute_mls_variance_ratio_ucb_sq(
+                    num_terms=[(ms_rep[1], df_rep)],
+                    den_terms=[(ms_rep[0], df_rep)],
+                    alpha=precision_alpha,
+                )
+                pass_p = np.asarray(ucb_sq < (max_sd_ratio ** 2), dtype=bool)
+            else:
+                pass_p = np.zeros(m_sims, dtype=bool)
+
+        return pass_m, pass_p
+
+    pass_m_alt, pass_p_alt = _run_batch(bias_b, rng, n_sims)
+    cond_pwr = float(np.mean(pass_m_alt))
+    if include_precision_check:
+        assert pass_p_alt is not None
+        prec_pwr: float | None = float(np.mean(pass_p_alt))
+        joint_pwr = float(np.mean(pass_m_alt & pass_p_alt))
+    else:
+        prec_pwr = None
+        joint_pwr = cond_pwr
+
+    n_bnd = max(n_sims // 2, 1000)
+    pm_hi, _ = _run_batch(upper_margin, np.random.default_rng(seed + 701), n_bnd)
+    pm_lo, _ = _run_batch(lower_margin, np.random.default_rng(seed + 702), n_bnd)
+    bnd_rate = float(max(np.mean(pm_hi), np.mean(pm_lo)))
+
+    return cond_pwr, bnd_rate, prec_pwr, joint_pwr
 
 
 def analyze_two_way_power(
@@ -652,7 +864,7 @@ def analyze_two_way_power(
     criteria: EquivalenceCriteria,
     design: DesignSpec,
 ) -> PowerResult:
-    """Compute exact conditional power, assurance power, and optional precision power for 2-way TOST."""
+    """Compute mean equivalence power and optional MLS precision power for balanced paired 2-way TOST."""
     site_names = list(sites.keys())
     if len(site_names) < 2:
         raise ValueError("Two-way transfer requires at least two sites (A and B).")
@@ -666,7 +878,6 @@ def analyze_two_way_power(
             design=design,
             transfer_type="two_way",
             conditional_power=0.0,
-            assurance_power=0.0,
             precision_power=0.0 if criteria.include_precision_check else None,
             joint_power=0.0,
             se_by_comparison={comp_label: float("nan")},
@@ -681,22 +892,26 @@ def analyze_two_way_power(
 
     se_cond, df_cond, notes = compute_pairwise_se_and_df(site_a, site_b, shared, design)
 
-    # Flag planning-vs-REML sensitivity when zero variance components are entered for multi-run/multi-item designs
-    if (site_a.run_sd.sd == 0.0 or site_b.run_sd.sd == 0.0) and design.n_runs >= 2:
+    # Hard unidentifiability guard 1: single shared item (I=1) with Site×Item SD > 0
+    if design.n_items == 1 and shared.site_by_item_sd.sd > 0.0:
         notes.append(
-            "Note: Planned Between-Run SD is 0 while n_runs >= 2. Tab 4 REML still estimates a "
-            "between-run random effect from the observed runs; random run noise can reduce realized "
-            "Satterthwaite df and empirical power below this optimistic zero-drift estimate."
+            "Unidentifiable standalone 2-way TOST: 1 shared item (I = 1) with Site×Item SD > 0 "
+            "confounds item-specific matrix bias with fixed site bias. Increase n_items >= 2."
         )
-    if shared.site_by_item_sd.sd == 0.0 and design.n_items >= 2:
-        if site_a.run_sd.sd == 0.0 and site_b.run_sd.sd == 0.0:
-            notes.append(
-                "Note: Planned Site×Item SD is 0 while >= 2 shared items are tested. Tab 4 REML still "
-                "estimates site×item interaction if cells are replicated, which can lower realized df."
-            )
+        return PowerResult(
+            design=design,
+            transfer_type="two_way",
+            conditional_power=0.0,
+            precision_power=0.0 if criteria.include_precision_check else None,
+            joint_power=0.0,
+            se_by_comparison={comp_label: float(se_cond)},
+            df_by_comparison={comp_label: 0.0},
+            power_by_comparison={comp_label: 0.0},
+            boundary_false_equiv_rate=None,
+            notes=notes,
+        )
 
-    # Standalone frequentist 2-way TOST is unidentifiable when R = 1 and run_sd > 0
-    # because the single run's shift is completely confounded with fixed site bias (cannot bound Type I error).
+    # Hard unidentifiability guard 2: R=1 crossed (or nested I=1,R=1) with Between-Run SD > 0
     if _is_single_run_unidentifiable(design, site_a.run_sd.sd) or _is_single_run_unidentifiable(
         design, site_b.run_sd.sd
     ):
@@ -709,7 +924,6 @@ def analyze_two_way_power(
             design=design,
             transfer_type="two_way",
             conditional_power=0.0,
-            assurance_power=0.0,
             precision_power=0.0 if criteria.include_precision_check else None,
             joint_power=0.0,
             se_by_comparison={comp_label: float(se_cond)},
@@ -719,120 +933,122 @@ def analyze_two_way_power(
             notes=notes,
         )
 
-    cond_power = exact_tost_power(
-        delta=criteria.expected_bias_b,
-        lower_margin=criteria.lower_margin,
-        upper_margin=criteria.upper_margin,
-        se=se_cond,
-        df=df_cond,
-        alpha=criteria.alpha,
+    # Check precision identifiability in 2-way:
+    # - 1 obs per item per site (R=1, K=1): site IP SDs cannot be separated from paired differences
+    # - Nested R=1 with planned run_sd > 0: 1 run per item per site confounds between-run with item / site×item
+    is_paired_1obs = design.n_runs == 1 and design.n_reps == 1
+    is_nested_r1_with_run = (
+        design.run_structure == "nested"
+        and design.n_runs == 1
+        and (site_a.run_sd.sd > 0.0 or site_b.run_sd.sd > 0.0)
     )
+    precision_identifiable = not (is_paired_1obs or is_nested_r1_with_run)
+    if criteria.include_precision_check and not precision_identifiable:
+        if is_nested_r1_with_run:
+            notes.append(
+                "Precision comparability unidentifiable: nested R=1 assigns 1 run per item at each site, "
+                "so per-site Between-Run SD > 0 cannot be separated from item / site×item variance. "
+                "Increase n_runs >= 2 for a 2-way precision check."
+            )
+        else:
+            notes.append(
+                "Precision comparability unidentifiable: 1 observation per item per site (R=1, K=1) "
+                "cannot separate individual site IP SDs from paired differences."
+            )
 
-    boundary_rate = max(
-        exact_tost_power(
-            delta=criteria.upper_margin,
-            lower_margin=criteria.lower_margin,
-            upper_margin=criteria.upper_margin,
-            se=se_cond,
-            df=df_cond,
-            alpha=criteria.alpha,
-        ),
-        exact_tost_power(
-            delta=criteria.lower_margin,
-            lower_margin=criteria.lower_margin,
-            upper_margin=criteria.upper_margin,
-            se=se_cond,
-            df=df_cond,
-            alpha=criteria.alpha,
-        ),
-    )
+    # Exact Owen's Q for pure single-component cases (exact paired-t R=1,K=1 or crossed I=1,R=1,K>=2 with run_sd=0)
+    pure_paired_t = is_paired_1obs and design.n_items >= 2
+    df_run_exp, df_rep_exp, _ = _site_residual_and_run_df(design)
+    pure_single_rep = (df_run_exp == 0.0) and (design.n_items == 1) and (df_rep_exp > 0) and (not is_nested_r1_with_run)
 
-    prec_power: float | None = None
-    if criteria.include_precision_check:
-        _, _, v_ip_a, df_ip_a = _site_mean_variance_and_df(site_a, design)
-        _, _, v_ip_b, df_ip_b = _site_mean_variance_and_df(site_b, design)
-        prec_power = precision_ratio_power(
-            sd_ref=math.sqrt(v_ip_a),
-            sd_rec=math.sqrt(v_ip_b),
-            df_ref=df_ip_a,
-            df_rec=df_ip_b,
-            max_sd_ratio=criteria.max_sd_ratio,
-            alpha=criteria.precision_alpha,
-        )
-
-    if criteria.use_assurance_power:
-        rng = np.random.default_rng(criteria.random_seed)
-        n_draws = min(max(criteria.n_mc_sims // 4, 250), 800)
-        run_mat, rep_mat = _sample_site_prior_sds([site_a, site_b], n_draws, rng)
-        run_a_draws, run_b_draws = run_mat[:, 0], run_mat[:, 1]
-        rep_a_draws, rep_b_draws = rep_mat[:, 0], rep_mat[:, 1]
-        si_draws = _sample_prior_sds(shared.site_by_item_sd.sd, shared.site_by_item_sd.df, n_draws, rng)
-
-        v_draws = _pairwise_contrast_variance_batch(
-            design=design,
-            s_run_a=run_a_draws,
-            s_rep_a=rep_a_draws,
-            s_run_b=run_b_draws,
-            s_rep_b=rep_b_draws,
-            s_si=si_draws,
-        )
-        se_draws = np.sqrt(np.maximum(v_draws, 1e-18))
-        df_draws = _pairwise_contrast_df_batch(
-            design=design,
-            s_run_a=run_a_draws,
-            s_rep_a=rep_a_draws,
-            s_run_b=run_b_draws,
-            s_rep_b=rep_b_draws,
-            s_si=si_draws,
-            total_var=v_draws,
-        )
-
-        powers = exact_tost_power_batch(
+    if pure_paired_t or pure_single_rep:
+        cond_power = exact_tost_power(
             delta=criteria.expected_bias_b,
             lower_margin=criteria.lower_margin,
             upper_margin=criteria.upper_margin,
-            se_arr=se_draws,
-            df=df_draws,
+            se=se_cond,
+            df=df_cond,
             alpha=criteria.alpha,
         )
-        assurance_power = float(np.mean(powers))
-
+        boundary_rate = max(
+            exact_tost_power(
+                delta=criteria.upper_margin,
+                lower_margin=criteria.lower_margin,
+                upper_margin=criteria.upper_margin,
+                se=se_cond,
+                df=df_cond,
+                alpha=criteria.alpha,
+            ),
+            exact_tost_power(
+                delta=criteria.lower_margin,
+                lower_margin=criteria.lower_margin,
+                upper_margin=criteria.upper_margin,
+                se=se_cond,
+                df=df_cond,
+                alpha=criteria.alpha,
+            ),
+        )
+        prec_power: float | None = None
         if criteria.include_precision_check:
-            v_ip_a_draws = run_a_draws ** 2 + rep_a_draws ** 2
-            v_ip_b_draws = run_b_draws ** 2 + rep_b_draws ** 2
-            ip_a_draws = np.sqrt(v_ip_a_draws)
-            ip_b_draws = np.sqrt(v_ip_b_draws)
-            df_ip_a_draws = _site_ip_df_batch(design, run_a_draws ** 2, rep_a_draws ** 2)
-            df_ip_b_draws = _site_ip_df_batch(design, run_b_draws ** 2, rep_b_draws ** 2)
-            f_crit = stats.f.ppf(criteria.precision_alpha, df_ip_b_draws, df_ip_a_draws)
-            ratios = np.where(ip_a_draws > 0, ip_b_draws / np.maximum(ip_a_draws, 1e-18), np.inf)
-            thresholds = np.where(
-                ratios > 0,
-                ((criteria.max_sd_ratio / np.maximum(ratios, 1e-18)) ** 2) * f_crit,
-                np.inf,
-            )
-            prec_draws = np.clip(stats.f.cdf(thresholds, df_ip_b_draws, df_ip_a_draws), 0.0, 1.0)
-            prec_power = float(np.mean(prec_draws))
-            joint_power = float(np.mean(powers * prec_draws))
-        else:
-            joint_power = assurance_power
-    else:
-        assurance_power = cond_power
+            if not precision_identifiable:
+                prec_power = 0.0
+            else:
+                _, _, v_ip_a, df_ip_a = _site_mean_variance_and_df(site_a, design)
+                _, _, v_ip_b, df_ip_b = _site_mean_variance_and_df(site_b, design)
+                prec_power = precision_ratio_power(
+                    sd_ref=math.sqrt(v_ip_a),
+                    sd_rec=math.sqrt(v_ip_b),
+                    df_ref=df_ip_a,
+                    df_rec=df_ip_b,
+                    max_sd_ratio=criteria.max_sd_ratio,
+                    alpha=criteria.precision_alpha,
+                )
         joint_power = cond_power * prec_power if prec_power is not None else cond_power
+    else:
+        cond_power, boundary_rate, prec_power, joint_power = _simulate_two_way_reml_and_mls(
+            site_a=site_a,
+            site_b=site_b,
+            shared=shared,
+            design=design,
+            lower_margin=criteria.lower_margin,
+            upper_margin=criteria.upper_margin,
+            bias_b=criteria.expected_bias_b,
+            alpha=criteria.alpha,
+            include_precision_check=criteria.include_precision_check,
+            max_sd_ratio=criteria.max_sd_ratio,
+            precision_alpha=criteria.precision_alpha,
+            precision_identifiable=precision_identifiable,
+            n_sims=criteria.n_mc_sims,
+            seed=criteria.random_seed,
+        )
 
     return PowerResult(
         design=design,
         transfer_type="two_way",
         conditional_power=float(cond_power),
-        assurance_power=float(assurance_power),
         precision_power=prec_power,
         joint_power=float(joint_power),
         se_by_comparison={comp_label: float(se_cond)},
         df_by_comparison={comp_label: float(df_cond)},
-        power_by_comparison={comp_label: float(assurance_power if criteria.use_assurance_power else cond_power)},
+        power_by_comparison={comp_label: float(cond_power)},
         boundary_false_equiv_rate=float(boundary_rate),
         notes=notes,
     )
+
+
+def _half_student_t_logpdf_sd(sd: np.ndarray, nu: float, scale: np.ndarray | float) -> np.ndarray:
+    c = (
+        math.log(2.0)
+        + math.lgamma(0.5 * (nu + 1.0))
+        - math.lgamma(0.5 * nu)
+        - 0.5 * math.log(nu * math.pi)
+        - np.log(scale)
+    )
+    return c - 0.5 * (nu + 1.0) * np.log1p((sd ** 2) / (nu * (scale ** 2)))
+
+
+def _invgamma_logpdf(x: np.ndarray, alpha: float | np.ndarray, beta: float | np.ndarray) -> np.ndarray:
+    return alpha * np.log(beta) - special.gammaln(alpha) - (alpha + 1.0) * np.log(x) - beta / x
 
 
 def _simulate_three_way_bayesian_lmm_trials(
@@ -842,262 +1058,351 @@ def _simulate_three_way_bayesian_lmm_trials(
     design: DesignSpec,
     bias_b: float,
     bias_c: float,
-    use_prior_uncertainty: bool,
     n_sims: int,
     seed: int,
 ) -> tuple[float, dict[str, float], float | None, float]:
-    """Vectorized hierarchical Monte Carlo simulation of a balanced paired 3-way Bayesian LMM transfer."""
+    """Vectorized sufficient-statistic Bayesian SNIS simulation matching Tab 4 PyMC 1-to-1."""
     rng = np.random.default_rng(seed)
     site_a, site_b, site_c = sites_list[0], sites_list[1], sites_list[2]
     names = [site_a.site_name, site_b.site_name, site_c.site_name]
     ni, nr, nk = design.n_items, design.n_runs, design.n_reps
-    n_obs_s = float(design.observations_per_site)
 
     lbl_ba = f"{names[1]} vs {names[0]}"
     lbl_ca = f"{names[2]} vs {names[0]}"
     lbl_cb = f"{names[2]} vs {names[1]}"
 
-    # Draw true SDs per simulation (or fix at point estimates)
-    if use_prior_uncertainty:
-        s_run, s_rep = _sample_site_prior_sds(sites_list, n_sims, rng)  # (M, 3)
-        s_item = _sample_prior_sds(shared.item_sd.sd, shared.item_sd.df, n_sims, rng)
-        s_si = _sample_prior_sds(shared.site_by_item_sd.sd, shared.site_by_item_sd.df, n_sims, rng)
-    else:
-        s_run = np.tile([s.run_sd.sd for s in sites_list], (n_sims, 1))
-        s_rep = np.tile([s.rep_sd.sd for s in sites_list], (n_sims, 1))
-        s_item = np.full(n_sims, shared.item_sd.sd)
-        s_si = np.full(n_sims, shared.site_by_item_sd.sd)
-
-    mu_true_vec = [0.0, bias_b, bias_c]
-
-    # Shared item effects across all 3 sites
-    u_item_shared = rng.normal(0.0, 1.0, size=(n_sims, ni)) * s_item[:, None]
-
-    y_site_mean = np.zeros((n_sims, 3), dtype=float)
-    ms_rep_site = np.zeros((n_sims, 3), dtype=float)
-    ms_run_site = np.zeros((n_sims, 3), dtype=float)
-    df_site_mean_eff = np.ones((n_sims, 3), dtype=float)
-    v_mean_within_site = np.zeros((n_sims, 3), dtype=float)
-    d_run_est = np.zeros((n_sims, 3), dtype=float)
-    v_run_prior_ip = np.zeros((n_sims, 3), dtype=float)
-    d_within_item_est = np.zeros((n_sims, 3), dtype=float)
-    item_means_list: list[np.ndarray] = []
-
-    df_run_exp, df_rep_exp, m_per_run = _site_residual_and_run_df(design)
-
-    for s_idx in range(3):
-        u_i = u_item_shared[:, :, None, None]
-        w_si = rng.normal(0.0, 1.0, size=(n_sims, ni, 1, 1)) * s_si[:, None, None, None]
-
-        if design.run_structure == "crossed":
-            v_r = rng.normal(0.0, 1.0, size=(n_sims, 1, nr, 1)) * s_run[:, s_idx, None, None, None]
-        else:
-            v_r = rng.normal(0.0, 1.0, size=(n_sims, ni, nr, 1)) * s_run[:, s_idx, None, None, None]
-
-        eps = rng.normal(0.0, 1.0, size=(n_sims, ni, nr, nk)) * s_rep[:, s_idx, None, None, None]
-        y_s = mu_true_vec[s_idx] + u_i + w_si + v_r + eps  # (M, ni, nr, nk)
-
-        site_mean_s = y_s.mean(axis=(1, 2, 3))
-        y_site_mean[:, s_idx] = site_mean_s
-        item_means_s = y_s.mean(axis=(2, 3))  # (M, ni)
-        item_means_list.append(item_means_s)
-
-        if design.run_structure == "crossed":
-            run_means = y_s.mean(axis=(1, 3))  # (M, nr)
-            if df_rep_exp > 0:
-                resid_s = (
-                    y_s
-                    - item_means_s[:, :, None, None]
-                    - run_means[:, None, :, None]
-                    + site_mean_s[:, None, None, None]
-                )
-                ms_rep_s = np.sum(resid_s ** 2, axis=(1, 2, 3)) / df_rep_exp
-            else:
-                ms_rep_s = np.zeros(n_sims, dtype=float)
-        else:
-            if df_rep_exp > 0:
-                cell_means = y_s.mean(axis=3, keepdims=True)
-                ms_rep_s = np.sum((y_s - cell_means) ** 2, axis=(1, 2, 3)) / df_rep_exp
-            else:
-                ms_rep_s = np.zeros(n_sims, dtype=float)
-        ms_rep_site[:, s_idx] = ms_rep_s
-
-        prior_run_sd_s = sites_list[s_idx].run_sd.sd
-        prior_run_df_s = sites_list[s_idx].run_sd.df
-
-        if design.run_structure == "crossed":
-            if nr > 1:
-                df_run_s = df_run_exp
-                ms_run_s = np.sum((run_means - site_mean_s[:, None]) ** 2, axis=1) * m_per_run / df_run_s
-                if df_rep_exp > 0:
-                    var_run_only = np.maximum((ms_run_s - ms_rep_s) / m_per_run, 0.0)
-                    v_mean_s = (var_run_only / float(nr)) + (ms_rep_s / n_obs_s)
-                    d_run_est[:, s_idx] = var_run_only / float(nr)
-                    d_within_item_est[:, s_idx] = ms_rep_s / float(nr * nk)
-                    df_site_mean_eff[:, s_idx] = np.where(
-                        var_run_only > 0.0,
-                        max(df_run_s, 1.0),
-                        max(df_rep_exp, 1.0),
-                    )
-                else:
-                    var_run_only = ms_run_s / m_per_run
-                    v_mean_s = ms_run_s / n_obs_s
-                    d_run_est[:, s_idx] = var_run_only / float(nr)
-                    d_within_item_est[:, s_idx] = np.zeros(n_sims, dtype=float)
-                    df_site_mean_eff[:, s_idx] = max(df_run_s, 1.0)
-            else:
-                ms_run_s = ms_rep_s
-                if prior_run_sd_s > 0:
-                    v_run_prior_s = prior_run_sd_s ** 2
-                    v_run_prior_ip[:, s_idx] = v_run_prior_s
-                    df_site_mean_eff[:, s_idx] = max(prior_run_df_s, 1.0)
-                else:
-                    v_run_prior_s = 0.0
-                    df_site_mean_eff[:, s_idx] = max(df_rep_exp, 1.0)
-                v_rep_term = ms_rep_s / n_obs_s if df_rep_exp > 0 else np.zeros(n_sims, dtype=float)
-                v_mean_s = v_rep_term + v_run_prior_s
-                d_run_est[:, s_idx] = v_run_prior_s
-                d_within_item_est[:, s_idx] = ms_rep_s / float(nr * nk) if df_rep_exp > 0 else np.full(n_sims, 1e-8)
-        else:
-            if nr > 1:
-                run_item_means = y_s.mean(axis=3)  # (M, ni, nr)
-                df_run_s = df_run_exp
-                ms_run_s = (
-                    np.sum((run_item_means - item_means_s[:, :, None]) ** 2, axis=(1, 2))
-                    * nk
-                    / df_run_s
-                )
-                if df_rep_exp > 0:
-                    var_run_only = np.maximum((ms_run_s - ms_rep_s) / m_per_run, 0.0)
-                    v_mean_s = (var_run_only / float(ni * nr)) + (ms_rep_s / n_obs_s)
-                    d_within_item_est[:, s_idx] = (var_run_only / float(nr)) + (ms_rep_s / float(nr * nk))
-                    df_site_mean_eff[:, s_idx] = np.where(
-                        var_run_only > 0.0,
-                        max(df_run_s, 1.0),
-                        max(df_rep_exp, 1.0),
-                    )
-                else:
-                    v_mean_s = ms_run_s / n_obs_s
-                    d_within_item_est[:, s_idx] = ms_run_s / float(nr * nk)
-                    df_site_mean_eff[:, s_idx] = max(df_run_s, 1.0)
-                d_run_est[:, s_idx] = 0.0
-            else:
-                ms_run_s = ms_rep_s
-                if prior_run_sd_s > 0:
-                    v_run_one = prior_run_sd_s ** 2
-                    v_run_prior_ip[:, s_idx] = v_run_one
-                    v_run_prior_s = v_run_one / float(ni)
-                    df_site_mean_eff[:, s_idx] = max(prior_run_df_s, 1.0)
-                else:
-                    v_run_one = 0.0
-                    v_run_prior_s = 0.0
-                    df_site_mean_eff[:, s_idx] = max(df_rep_exp, 1.0)
-                v_rep_term = ms_rep_s / n_obs_s if df_rep_exp > 0 else np.zeros(n_sims, dtype=float)
-                v_mean_s = v_rep_term + v_run_prior_s
-                d_run_est[:, s_idx] = 0.0
-                d_within_item_est[:, s_idx] = (
-                    (ms_rep_s / float(nr * nk) if df_rep_exp > 0 else np.zeros(n_sims, dtype=float))
-                    + v_run_one
-                )
-
-        ms_run_site[:, s_idx] = ms_run_s
-        v_mean_within_site[:, s_idx] = v_mean_s
-
-    # Site×Item interaction estimation across shared items
-    var_si_hat = np.zeros(n_sims, dtype=float)
-    ms_si_shared = np.zeros(n_sims, dtype=float)
-    df_si_shared = float(max(2 * (ni - 1), 1))
-    if ni > 1:
-        shared_mat = np.stack(item_means_list, axis=1)  # (M, 3, ni)
-        item_grand = shared_mat.mean(axis=1, keepdims=True)
-        site_grand = shared_mat.mean(axis=2, keepdims=True)
-        overall_grand = shared_mat.mean(axis=(1, 2), keepdims=True)
-        resid_si = shared_mat - item_grand - site_grand + overall_grand
-        ms_si_shared = np.sum(resid_si ** 2, axis=(1, 2)) / df_si_shared
-        within_on_item_avg = np.mean(d_within_item_est, axis=1)
-        var_si_hat = np.maximum(ms_si_shared - within_on_item_avg, 0.0)
-
-    # Construct site contrast estimates (delta_B, delta_C) and 2x2 sampling covariance Sigma_hat
-    v_site_total = np.zeros((n_sims, 3), dtype=float)
-    df_site_for_satt = df_site_mean_eff.copy()
-    delta_hat_ba = y_site_mean[:, 1] - y_site_mean[:, 0]
-    delta_hat_ca = y_site_mean[:, 2] - y_site_mean[:, 0]
-
-    for s_idx in range(3):
-        if nr == 1 and nk == 1 and ni > 1:
-            v_site_total[:, s_idx] = (ms_si_shared / float(ni)) + d_run_est[:, s_idx]
-            if sites_list[s_idx].run_sd.sd <= 0:
-                df_site_for_satt[:, s_idx] = df_si_shared
-        else:
-            v_site_total[:, s_idx] = v_mean_within_site[:, s_idx] + var_si_hat / float(ni)
-
-    v_site_total = np.maximum(v_site_total, 1e-12)
-    vA, vB, vC = v_site_total[:, 0], v_site_total[:, 1], v_site_total[:, 2]
-    s11 = vA + vB
-    s22 = vA + vC
-    s12 = vA
-
-    def _trial_pair_df(idx1: int, idx2: int) -> np.ndarray:
-        v1 = v_mean_within_site[:, idx1]
-        v2 = v_mean_within_site[:, idx2]
-        d1 = np.maximum(df_site_for_satt[:, idx1], 1.0)
-        d2 = np.maximum(df_site_for_satt[:, idx2], 1.0)
-        v_si_pair = var_si_hat * (2.0 / float(ni))
-        tot = np.maximum(v1 + v2 + v_si_pair, 1e-18)
-        den = (v1 ** 2) / d1 + (v2 ** 2) / d2 + (v_si_pair ** 2) / df_si_shared
-        max_p_df = float(max(2 * design.observations_per_site - 2, 2))
-        return np.clip((tot ** 2) / np.maximum(den, 1e-30), 1.0, max_p_df)
-
-    df_post_ba = _trial_pair_df(0, 1)
-    df_post_ca = _trial_pair_df(0, 2)
-    df_post_cb = _trial_pair_df(1, 2)
-
-    # Conjugate 2x2 Normal-Normal posterior update for delta = (delta_BA, delta_CA)^T
+    margin_hw = max(0.5 * (criteria.upper_margin - criteria.lower_margin), 1e-6)
+    within_prior_scale = margin_hw
     tau = criteria.effective_prior_bias_sd()
-    p0 = 1.0 / (tau ** 2)
 
-    det_s = np.maximum(s11 * s22 - s12 ** 2, 1e-24)
-    inv_s11 = s22 / det_s
-    inv_s22 = s11 / det_s
-    inv_s12 = -s12 / det_s
+    nested_r1 = (design.run_structure == "nested") and (nr == 1) and (ni >= 2)
+    nested_r1_k1 = nested_r1 and (nk == 1)
+    has_si_re = (ni >= 2) and (nr * nk >= 2) and (not nested_r1)
+    df_run, df_rep, m_run = _site_residual_and_run_df(design)
 
-    q11 = inv_s11 + p0
-    q22 = inv_s22 + p0
-    q12 = inv_s12
+    # Bias prior covariance/precision on (delta_BA, delta_CA)
+    if criteria.three_way_mode == "all_pairwise":
+        sigma0 = (tau ** 2) * np.array([[1.0, 0.5], [0.5, 1.0]], dtype=float)
+        p0 = (1.0 / (tau ** 2)) * np.array([[4.0 / 3.0, -2.0 / 3.0], [-2.0 / 3.0, 4.0 / 3.0]], dtype=float)
+    else:
+        sigma0 = (tau ** 2) * np.eye(2, dtype=float)
+        p0 = (1.0 / (tau ** 2)) * np.eye(2, dtype=float)
 
-    det_q = np.maximum(q11 * q22 - q12 ** 2, 1e-24)
-    post_v11 = q22 / det_q
-    post_v22 = q11 / det_q
-    post_v12 = -q12 / det_q
+    s_run_true = [s.run_sd.sd for s in sites_list]
+    nu_run_prior = [max(float(s.run_sd.df), 2.0) for s in sites_list]
+    s_rep_true = [s.rep_sd.sd for s in sites_list]
+    s_si_true = shared.site_by_item_sd.sd
 
-    rhs1 = inv_s11 * delta_hat_ba + inv_s12 * delta_hat_ca
-    rhs2 = inv_s12 * delta_hat_ba + inv_s22 * delta_hat_ca
+    # True sampling covariance of (delta_hat_BA, delta_hat_CA) and orthogonal sufficient stats
+    if design.run_structure == "crossed":
+        v_mean_true = [
+            (s_run_true[s] ** 2) / float(nr)
+            + (s_rep_true[s] ** 2) / float(ni * nr * nk)
+            + (s_si_true ** 2) / float(ni)
+            for s in range(3)
+        ]
+        r_plus_true = [(s_rep_true[s] ** 2) / float(nr * nk) for s in range(3)]
+    else:
+        v_mean_true = [
+            (s_run_true[s] ** 2) / float(ni * nr)
+            + (s_rep_true[s] ** 2) / float(ni * nr * nk)
+            + (s_si_true ** 2) / float(ni)
+            for s in range(3)
+        ]
+        r_plus_true = [(s_run_true[s] ** 2) / float(nr) + (s_rep_true[s] ** 2) / float(nr * nk) for s in range(3)]
 
-    mu_post_ba = post_v11 * rhs1 + post_v12 * rhs2
-    mu_post_ca = post_v12 * rhs1 + post_v22 * rhs2
-    mu_post_cb = mu_post_ca - mu_post_ba
+    sigma_m_true = np.array(
+        [
+            [max(v_mean_true[0] + v_mean_true[1], 1e-18), v_mean_true[0]],
+            [v_mean_true[0], max(v_mean_true[0] + v_mean_true[2], 1e-18)],
+        ],
+        dtype=float,
+    )
+    deltas = rng.multivariate_normal([bias_b, bias_c], sigma_m_true, size=n_sims)
 
-    sd_post_ba = np.sqrt(np.maximum(post_v11, 1e-18))
-    sd_post_ca = np.sqrt(np.maximum(post_v22, 1e-18))
-    sd_post_cb = np.sqrt(np.maximum(post_v11 + post_v22 - 2.0 * post_v12, 1e-18))
+    ss_rep = np.zeros((n_sims, 3), dtype=float)
+    if df_rep > 0:
+        for s in range(3):
+            ss_rep[:, s] = (s_rep_true[s] ** 2) * rng.chisquare(df_rep, size=n_sims)
+
+    ss_run = np.zeros((n_sims, 3), dtype=float)
+    if df_run > 0:
+        for s in range(3):
+            ss_run[:, s] = (m_run * (s_run_true[s] ** 2) + s_rep_true[s] ** 2) * rng.chisquare(df_run, size=n_sims)
+
+    w_si = np.zeros((n_sims, 2, 2), dtype=float)
+    if ni >= 2:
+        ca_t, cb_t, cc_t = [s_si_true ** 2 + r_plus_true[s] for s in range(3)]
+        s_cell_true = np.array(
+            [[max(ca_t + cb_t, 1e-18), ca_t], [ca_t, max(ca_t + cc_t, 1e-18)]],
+            dtype=float,
+        )
+        l_cell = np.linalg.cholesky(s_cell_true)
+        z_cell = rng.normal(size=(n_sims, ni - 1, 2)) @ l_cell.T
+        w_si = np.einsum("mik,mil->mkl", z_cell, z_cell)
+
+    has_run_in_mod = (df_run > 0) or (nested_r1 and not nested_r1_k1)
+    use_hist_run = [(s_run_true[s] > 0.0) and (not nested_r1_k1) for s in range(3)]
+    prec_identifiable_3way = not (
+        design.run_structure == "crossed" and nr == 1 and any(sr > 0.0 for sr in s_run_true)
+    )
+
+    q_draws = 192
+    batch_size = 250
+    pass_ba = np.zeros(n_sims, dtype=bool)
+    pass_ca = np.zeros(n_sims, dtype=bool)
+    pass_cb = np.zeros(n_sims, dtype=bool)
+    pass_prec = np.zeros(n_sims, dtype=bool)
+
+    def _sample_hst(nu: float, sc: float | np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+        chi = rng.chisquare(nu, size=shape)
+        z = np.abs(rng.normal(size=shape))
+        return sc * z / np.sqrt(chi / nu)
+
+    def _sample_invgamma(alpha_v: float | np.ndarray, beta_v: float | np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+        g = rng.gamma(alpha_v, scale=1.0, size=shape)
+        return beta_v / np.maximum(g, 1e-30)
 
     L = criteria.lower_margin
     U = criteria.upper_margin
     thresh = criteria.rope_prob_threshold
+    prec_thresh = 1.0 - criteria.precision_alpha
+    r_max = criteria.max_sd_ratio
+    var_floor = 1e-12 * (margin_hw ** 2)
 
-    prob_ba = stats.t.cdf((U - mu_post_ba) / sd_post_ba, df=df_post_ba) - stats.t.cdf(
-        (L - mu_post_ba) / sd_post_ba, df=df_post_ba
-    )
-    prob_ca = stats.t.cdf((U - mu_post_ca) / sd_post_ca, df=df_post_ca) - stats.t.cdf(
-        (L - mu_post_ca) / sd_post_ca, df=df_post_ca
-    )
-    prob_cb = stats.t.cdf((U - mu_post_cb) / sd_post_cb, df=df_post_cb) - stats.t.cdf(
-        (L - mu_post_cb) / sd_post_cb, df=df_post_cb
-    )
+    for start in range(0, n_sims, batch_size):
+        end = min(start + batch_size, n_sims)
+        bs = end - start
+        d_b = deltas[start:end]
+        sr_b = ss_rep[start:end]
+        sn_b = ss_run[start:end]
+        w_b = w_si[start:end]
 
-    pass_ba = prob_ba >= thresh
-    pass_ca = prob_ca >= thresh
-    pass_cb = prob_cb >= thresh
+        v_rep_prop = np.zeros((bs, q_draws, 3), dtype=float)
+        log_q_rep = np.zeros((bs, q_draws, 3), dtype=float)
+        for s in range(3):
+            if df_rep > 0:
+                a1 = max(0.45 * df_rep, 1.2)
+                b1 = np.maximum(0.45 * sr_b[:, s], 1e-8 * (margin_hw ** 2))
+                a2 = 1.5
+                b2 = np.maximum(0.5 * (sr_b[:, s] / max(df_rep, 1.0)), 1e-8 * (margin_hw ** 2))
+                mf = rng.uniform(size=(bs, q_draws)) < 0.95
+                vs = np.where(
+                    mf,
+                    _sample_invgamma(a1, b1[:, None], (bs, q_draws)),
+                    _sample_invgamma(a2, b2[:, None], (bs, q_draws)),
+                )
+                vs = np.maximum(vs, var_floor)
+                lp1 = math.log(0.95) + _invgamma_logpdf(vs, a1, b1[:, None])
+                lp2 = math.log(0.05) + _invgamma_logpdf(vs, a2, b2[:, None])
+                lqs = np.logaddexp(lp1, lp2)
+            elif nested_r1_k1 or (design.run_structure == "crossed" and nr == 1 and nk == 1):
+                df_w = max(ni - 1, 1)
+                avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
+                a1 = max(0.45 * df_w, 1.2)
+                b1 = np.maximum(a1 * avg_w, 1e-8 * (margin_hw ** 2))
+                mf = rng.uniform(size=(bs, q_draws)) < 0.92
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-9)
+                vs = np.where(mf, _sample_invgamma(a1, b1[:, None], (bs, q_draws)), sd_p ** 2)
+                vs = np.maximum(vs, var_floor)
+                lp1 = math.log(0.92) + _invgamma_logpdf(vs, a1, b1[:, None])
+                lp2 = math.log(0.08) + _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
+                lqs = np.logaddexp(lp1, lp2)
+            else:
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-9)
+                vs = np.maximum(sd_p ** 2, var_floor)
+                lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
+            v_rep_prop[:, :, s] = vs
+            log_q_rep[:, :, s] = lqs
+
+        v_run_prop = np.zeros((bs, q_draws, 3), dtype=float)
+        log_q_run = np.zeros((bs, q_draws, 3), dtype=float)
+        for s in range(3):
+            if has_run_in_mod:
+                if df_run > 0:
+                    rep_est = (sr_b[:, s] / df_rep) if df_rep > 0 else np.zeros(bs)
+                    v_run_est = np.maximum((sn_b[:, s] / df_run - rep_est) / m_run, 1e-4 * (margin_hw ** 2))
+                    if use_hist_run[s]:
+                        au = 0.5 * (nu_run_prior[s] + 0.85 * df_run)
+                        bu = 0.5 * (nu_run_prior[s] * (s_run_true[s] ** 2) + 0.85 * df_run * v_run_est)
+                        mf = rng.uniform(size=(bs, q_draws)) < 0.92
+                        vs = np.where(
+                            mf,
+                            _sample_invgamma(au, bu[:, None], (bs, q_draws)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                        )
+                        vs = np.maximum(vs, var_floor)
+                        lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
+                        lp2 = math.log(0.08) + _invgamma_logpdf(
+                            vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
+                        )
+                        lqs = np.logaddexp(lp1, lp2)
+                    else:
+                        sc_r = np.minimum(
+                            np.maximum(np.sqrt(v_run_est + rep_est / m_run) * 1.5, 0.05 * margin_hw),
+                            within_prior_scale,
+                        )
+                        sd_r = np.maximum(_sample_hst(4.0, sc_r[:, None], (bs, q_draws)), 1e-9)
+                        vs = np.maximum(sd_r ** 2, var_floor)
+                        lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, sc_r[:, None]) - np.log(2.0 * np.sqrt(vs))
+                else:
+                    # Nested R=1, K>=2: run_var informed by w_si (df = ni-1) + prior
+                    df_w = max(ni - 1, 1)
+                    avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
+                    v_run_est = np.maximum(avg_w - (sr_b[:, s] / max(df_rep, 1.0)) / float(nk), 1e-4 * (margin_hw ** 2))
+                    if use_hist_run[s]:
+                        au = 0.5 * (nu_run_prior[s] + 0.85 * df_w)
+                        bu = 0.5 * (nu_run_prior[s] * (s_run_true[s] ** 2) + 0.85 * df_w * v_run_est)
+                        mf = rng.uniform(size=(bs, q_draws)) < 0.92
+                        vs = np.where(
+                            mf,
+                            _sample_invgamma(au, bu[:, None], (bs, q_draws)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                        )
+                        vs = np.maximum(vs, var_floor)
+                        lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
+                        lp2 = math.log(0.08) + _invgamma_logpdf(
+                            vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
+                        )
+                        lqs = np.logaddexp(lp1, lp2)
+                    else:
+                        sc_r = np.minimum(np.maximum(np.sqrt(v_run_est) * 1.5, 0.05 * margin_hw), within_prior_scale)
+                        sd_r = np.maximum(_sample_hst(4.0, sc_r[:, None], (bs, q_draws)), 1e-9)
+                        vs = np.maximum(sd_r ** 2, var_floor)
+                        lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, sc_r[:, None]) - np.log(2.0 * np.sqrt(vs))
+                v_run_prop[:, :, s] = vs
+                log_q_run[:, :, s] = lqs
+            elif design.run_structure == "crossed" and nr == 1 and s_run_true[s] > 0.0:
+                vs = np.maximum(
+                    _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                    var_floor,
+                )
+                v_run_prop[:, :, s] = vs
+                log_q_run[:, :, s] = _invgamma_logpdf(
+                    vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
+                )
+
+        if has_si_re:
+            df_w = float(ni - 1)
+            avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
+            rep_cell = (np.mean(sr_b, axis=1) / max(df_rep, 1.0)) / float(nr * nk) if df_rep > 0 else np.zeros(bs)
+            sc_si = np.minimum(
+                np.maximum(1.5 * np.sqrt(np.maximum(avg_w, rep_cell)), 0.08 * margin_hw),
+                within_prior_scale,
+            )
+            sd_si = np.maximum(_sample_hst(4.0, sc_si[:, None], (bs, q_draws)), 1e-9)
+            v_si_prop = np.maximum(sd_si ** 2, var_floor)
+            log_q_si = _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 4.0, sc_si[:, None]) - np.log(2.0 * np.sqrt(v_si_prop))
+        else:
+            v_si_prop = np.zeros((bs, q_draws), dtype=float)
+            log_q_si = np.zeros((bs, q_draws), dtype=float)
+
+        # Log target = log prior + log likelihood(SS_rep, SS_run, W_si, marginal delta)
+        log_target = np.zeros((bs, q_draws), dtype=float)
+        for s in range(3):
+            vr = v_rep_prop[:, :, s]
+            log_target += _half_student_t_logpdf_sd(np.sqrt(vr), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vr))
+            if has_run_in_mod:
+                vrs = v_run_prop[:, :, s]
+                if use_hist_run[s]:
+                    log_target += _invgamma_logpdf(
+                        vrs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
+                    )
+                else:
+                    log_target += _half_student_t_logpdf_sd(np.sqrt(vrs), 4.0, within_prior_scale) - np.log(
+                        2.0 * np.sqrt(vrs)
+                    )
+            elif design.run_structure == "crossed" and nr == 1 and s_run_true[s] > 0.0:
+                vrs = v_run_prop[:, :, s]
+                log_target += _invgamma_logpdf(
+                    vrs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
+                )
+        if has_si_re:
+            log_target += _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 4.0, within_prior_scale) - np.log(
+                2.0 * np.sqrt(v_si_prop)
+            )
+
+        if df_rep > 0:
+            for s in range(3):
+                vr = v_rep_prop[:, :, s]
+                log_target += -0.5 * df_rep * np.log(vr) - 0.5 * sr_b[:, s, None] / vr
+        if df_run > 0:
+            for s in range(3):
+                lam = m_run * v_run_prop[:, :, s] + v_rep_prop[:, :, s]
+                log_target += -0.5 * df_run * np.log(lam) - 0.5 * sn_b[:, s, None] / lam
+        if ni >= 2:
+            if design.run_structure == "crossed":
+                ca = v_si_prop + v_rep_prop[:, :, 0] / float(nr * nk)
+                cb = v_si_prop + v_rep_prop[:, :, 1] / float(nr * nk)
+                cc = v_si_prop + v_rep_prop[:, :, 2] / float(nr * nk)
+            elif has_si_re:
+                ca = v_si_prop + v_run_prop[:, :, 0] / float(nr) + v_rep_prop[:, :, 0] / float(nr * nk)
+                cb = v_si_prop + v_run_prop[:, :, 1] / float(nr) + v_rep_prop[:, :, 1] / float(nr * nk)
+                cc = v_si_prop + v_run_prop[:, :, 2] / float(nr) + v_rep_prop[:, :, 2] / float(nr * nk)
+            elif not nested_r1_k1:
+                ca = v_run_prop[:, :, 0] + v_rep_prop[:, :, 0] / float(nk)
+                cb = v_run_prop[:, :, 1] + v_rep_prop[:, :, 1] / float(nk)
+                cc = v_run_prop[:, :, 2] + v_rep_prop[:, :, 2] / float(nk)
+            else:
+                ca = v_rep_prop[:, :, 0]
+                cb = v_rep_prop[:, :, 1]
+                cc = v_rep_prop[:, :, 2]
+            s11_c, s22_c, s12_c = ca + cb, ca + cc, ca
+            det_s_c = np.maximum(s11_c * s22_c - s12_c ** 2, 1e-36)
+            tr_w = (s22_c * w_b[:, 0, 0, None] + s11_c * w_b[:, 1, 1, None] - 2.0 * s12_c * w_b[:, 0, 1, None]) / det_s_c
+            log_target += -0.5 * float(ni - 1) * np.log(det_s_c) - 0.5 * tr_w
+
+        if design.run_structure == "crossed":
+            vma = v_run_prop[:, :, 0] / float(nr) + v_rep_prop[:, :, 0] / float(ni * nr * nk) + v_si_prop / float(ni)
+            vmb = v_run_prop[:, :, 1] / float(nr) + v_rep_prop[:, :, 1] / float(ni * nr * nk) + v_si_prop / float(ni)
+            vmc = v_run_prop[:, :, 2] / float(nr) + v_rep_prop[:, :, 2] / float(ni * nr * nk) + v_si_prop / float(ni)
+        else:
+            vma = v_run_prop[:, :, 0] / float(ni * nr) + v_rep_prop[:, :, 0] / float(ni * nr * nk) + v_si_prop / float(ni)
+            vmb = v_run_prop[:, :, 1] / float(ni * nr) + v_rep_prop[:, :, 1] / float(ni * nr * nk) + v_si_prop / float(ni)
+            vmc = v_run_prop[:, :, 2] / float(ni * nr) + v_rep_prop[:, :, 2] / float(ni * nr * nk) + v_si_prop / float(ni)
+
+        sm11, sm22, sm12 = vma + vmb, vma + vmc, vma
+        mt11, mt22, mt12 = sm11 + sigma0[0, 0], sm22 + sigma0[1, 1], sm12 + sigma0[0, 1]
+        det_m = np.maximum(mt11 * mt22 - mt12 ** 2, 1e-36)
+        d1, d2 = d_b[:, 0, None], d_b[:, 1, None]
+        log_target += -0.5 * np.log(det_m) - 0.5 * (mt22 * (d1 ** 2) + mt11 * (d2 ** 2) - 2.0 * mt12 * d1 * d2) / det_m
+
+        log_q = np.sum(log_q_rep, axis=2) + np.sum(log_q_run, axis=2) + log_q_si
+        lw = log_target - log_q
+        lw -= np.max(lw, axis=1, keepdims=True)
+        w = np.exp(lw)
+        w /= np.sum(w, axis=1, keepdims=True)
+
+        # Conditional posterior (delta_BA, delta_CA) | delta_hat, theta
+        det_sm = np.maximum(sm11 * sm22 - sm12 ** 2, 1e-36)
+        is11, is22, is12 = sm22 / det_sm, sm11 / det_sm, -sm12 / det_sm
+        qp11, qp22, qp12 = is11 + p0[0, 0], is22 + p0[1, 1], is12 + p0[0, 1]
+        det_qp = np.maximum(qp11 * qp22 - qp12 ** 2, 1e-36)
+        pv11, pv22, pv12 = qp22 / det_qp, qp11 / det_qp, -qp12 / det_qp
+        rhs1 = is11 * d1 + is12 * d2
+        rhs2 = is12 * d1 + is22 * d2
+        mu_ba = pv11 * rhs1 + pv12 * rhs2
+        mu_ca = pv12 * rhs1 + pv22 * rhs2
+        mu_cb = mu_ca - mu_ba
+        sd_ba = np.sqrt(np.maximum(pv11, 1e-18))
+        sd_ca = np.sqrt(np.maximum(pv22, 1e-18))
+        sd_cb = np.sqrt(np.maximum(pv11 + pv22 - 2.0 * pv12, 1e-18))
+
+        pr_ba = np.sum(w * (stats.norm.cdf((U - mu_ba) / sd_ba) - stats.norm.cdf((L - mu_ba) / sd_ba)), axis=1)
+        pr_ca = np.sum(w * (stats.norm.cdf((U - mu_ca) / sd_ca) - stats.norm.cdf((L - mu_ca) / sd_ca)), axis=1)
+        pr_cb = np.sum(w * (stats.norm.cdf((U - mu_cb) / sd_cb) - stats.norm.cdf((L - mu_cb) / sd_cb)), axis=1)
+
+        pass_ba[start:end] = pr_ba >= thresh
+        pass_ca[start:end] = pr_ca >= thresh
+        pass_cb[start:end] = pr_cb >= thresh
+
+        if criteria.include_precision_check and prec_identifiable_3way:
+            ip_a = np.sqrt(v_run_prop[:, :, 0] + v_rep_prop[:, :, 0])
+            ip_b = np.sqrt(v_run_prop[:, :, 1] + v_rep_prop[:, :, 1])
+            ip_c = np.sqrt(v_run_prop[:, :, 2] + v_rep_prop[:, :, 2])
+            p_prec_ba = np.sum(w * ((ip_b / ip_a) < r_max), axis=1)
+            p_prec_ca = np.sum(w * ((ip_c / ip_a) < r_max), axis=1)
+            pass_prec[start:end] = (p_prec_ba >= prec_thresh) & (p_prec_ca >= prec_thresh)
 
     if criteria.three_way_mode == "all_pairwise":
         pass_mean = pass_ba & pass_ca & pass_cb
@@ -1114,52 +1419,13 @@ def _simulate_three_way_bayesian_lmm_trials(
         }
 
     mean_joint_power = float(np.mean(pass_mean))
-
-    # Optional Bayesian precision check per site (using each site's exact IP variance & per-draw df)
-    prec_power: float | None = None
     if criteria.include_precision_check:
-        v_ip_hat = np.zeros((n_sims, 3), dtype=float)
-        df_ip_mat = np.zeros((n_sims, 3), dtype=float)
-        for s_idx in range(3):
-            if df_run_exp > 0 and df_rep_exp > 0:
-                v_ip_hat[:, s_idx] = (ms_run_site[:, s_idx] / m_per_run) + (1.0 - 1.0 / m_per_run) * ms_rep_site[:, s_idx]
-                df_ip_mat[:, s_idx] = _site_ip_df_batch(design, s_run[:, s_idx] ** 2, s_rep[:, s_idx] ** 2)
-            elif df_run_exp > 0:
-                v_ip_hat[:, s_idx] = ms_run_site[:, s_idx]
-                df_ip_mat[:, s_idx] = _site_ip_df_batch(design, s_run[:, s_idx] ** 2, s_rep[:, s_idx] ** 2)
-            elif df_rep_exp > 0:
-                v_rp = v_run_prior_ip[:, s_idx]
-                v_ip_hat[:, s_idx] = ms_rep_site[:, s_idx] + v_rp
-                df_rp = max(sites_list[s_idx].run_sd.df, 1.0)
-                df_e = max(df_rep_exp, 1.0)
-                den_ip = (ms_rep_site[:, s_idx] ** 2) / df_e + (v_rp ** 2) / df_rp
-                df_ip_mat[:, s_idx] = np.where(
-                    den_ip > 1e-30,
-                    np.maximum((v_ip_hat[:, s_idx] ** 2) / np.maximum(den_ip, 1e-30), 1.0),
-                    df_e,
-                )
-            else:
-                v_ip_hat[:, s_idx] = v_mean_within_site[:, s_idx] * n_obs_s
-                df_ip_mat[:, s_idx] = _site_ip_df_batch(design, s_run[:, s_idx] ** 2, s_rep[:, s_idx] ** 2)
-
-        v_ip_hat = np.maximum(v_ip_hat, 1e-12)
-        df_ip_a, df_ip_b, df_ip_c = df_ip_mat[:, 0], df_ip_mat[:, 1], df_ip_mat[:, 2]
-
-        ratio_sq_ba = v_ip_hat[:, 1] / v_ip_hat[:, 0]
-        ratio_sq_ca = v_ip_hat[:, 2] / v_ip_hat[:, 0]
-        r_max_sq = criteria.max_sd_ratio ** 2
-
-        p_prec_ba = stats.f.cdf(r_max_sq / ratio_sq_ba, df_ip_a, df_ip_b)
-        p_prec_ca = stats.f.cdf(r_max_sq / ratio_sq_ca, df_ip_a, df_ip_c)
-        prec_thresh = 1.0 - criteria.precision_alpha
-
-        pass_prec = (p_prec_ba >= prec_thresh) & (p_prec_ca >= prec_thresh)
+        if not prec_identifiable_3way:
+            return mean_joint_power, per_comp, 0.0, 0.0
         prec_power = float(np.mean(pass_prec))
         overall_joint = float(np.mean(pass_mean & pass_prec))
-    else:
-        overall_joint = mean_joint_power
-
-    return mean_joint_power, per_comp, prec_power, overall_joint
+        return mean_joint_power, per_comp, prec_power, overall_joint
+    return mean_joint_power, per_comp, None, mean_joint_power
 
 
 def analyze_three_way_power(
@@ -1168,7 +1434,7 @@ def analyze_three_way_power(
     criteria: EquivalenceCriteria,
     design: DesignSpec,
 ) -> PowerResult:
-    """Compute conditional power, assurance power, and operating characteristics for 3-way Bayesian LMM."""
+    """Compute mean equivalence power and operating characteristics for 3-way Bayesian LMM."""
     site_names = list(sites.keys())
     if len(site_names) < 3:
         raise ValueError("Three-way transfer requires three sites (A, B, and C).")
@@ -1190,7 +1456,6 @@ def analyze_three_way_power(
             design=design,
             transfer_type="three_way",
             conditional_power=0.0,
-            assurance_power=0.0,
             precision_power=0.0 if criteria.include_precision_check else None,
             joint_power=0.0,
             se_by_comparison=nan_comps,
@@ -1208,14 +1473,21 @@ def analyze_three_way_power(
     se_cb, df_cb, notes_cb = compute_pairwise_se_and_df(site_b, site_c, shared, design)
 
     notes = list(dict.fromkeys(notes_ba + notes_ca + notes_cb))
-    if any(_is_single_run_unidentifiable(design, s.run_sd.sd) for s in sites_list):
+    single_run_with_var = design.run_structure == "crossed" and design.n_runs == 1 and any(
+        s.run_sd.sd > 0.0 for s in sites_list
+    )
+    if single_run_with_var:
         notes.append(
             "Single-run Bayesian mode: because n_runs = 1 confounds run drift with site bias, "
             "both planning and Tab 4 PyMC inject the historical Between-Run SD prior (Student-t) "
-            "into the contrast posterior rather than relying on standalone experimental run data. "
-            "Because R = 1 borrows historical run_df while R = 2 estimates run_sd from only 1 df, "
-            "R = 1 nominal power is prior-dependent and not directly comparable to standalone R >= 2."
+            "into the contrast posterior."
         )
+        if criteria.include_precision_check:
+            notes.append(
+                "Precision comparability unidentifiable: crossed n_runs = 1 with Between-Run SD > 0 "
+                "provides 0 experimental run degrees of freedom, so receiving-site intermediate precision "
+                "cannot be certified (precision power = 0.0%; increase n_runs >= 2)."
+            )
 
     se_map = {lbl_ba: se_ba, lbl_ca: se_ca}
     df_map = {lbl_ba: df_ba, lbl_ca: df_ca}
@@ -1223,38 +1495,16 @@ def analyze_three_way_power(
         se_map[lbl_cb] = se_cb
         df_map[lbl_cb] = df_cb
 
-    cond_mean_pwr, cond_per_comp, cond_prec_pwr, cond_joint = _simulate_three_way_bayesian_lmm_trials(
+    cond_mean_pwr, per_comp_out, prec_out, joint_out = _simulate_three_way_bayesian_lmm_trials(
         sites_list=sites_list,
         shared=shared,
         criteria=criteria,
         design=design,
         bias_b=criteria.expected_bias_b,
         bias_c=criteria.expected_bias_c,
-        use_prior_uncertainty=False,
         n_sims=criteria.n_mc_sims,
         seed=criteria.random_seed,
     )
-
-    if criteria.use_assurance_power:
-        assur_mean_pwr, assur_per_comp, assur_prec_pwr, assur_joint = _simulate_three_way_bayesian_lmm_trials(
-            sites_list=sites_list,
-            shared=shared,
-            criteria=criteria,
-            design=design,
-            bias_b=criteria.expected_bias_b,
-            bias_c=criteria.expected_bias_c,
-            use_prior_uncertainty=True,
-            n_sims=criteria.n_mc_sims,
-            seed=criteria.random_seed + 101,
-        )
-        per_comp_out = assur_per_comp
-        prec_out = assur_prec_pwr
-        joint_out = assur_joint
-    else:
-        assur_mean_pwr = cond_mean_pwr
-        per_comp_out = cond_per_comp
-        prec_out = cond_prec_pwr
-        joint_out = cond_joint
 
     # Evaluate worst-case null boundary false equivalence rate across distinct boundary faces
     L_m, U_m = criteria.lower_margin, criteria.upper_margin
@@ -1296,7 +1546,6 @@ def analyze_three_way_power(
             design=design,
             bias_b=b_b,
             bias_c=b_c,
-            use_prior_uncertainty=False,
             n_sims=n_bnd_sims,
             seed=criteria.random_seed + 999 + v_idx * 17,
         )
@@ -1306,7 +1555,6 @@ def analyze_three_way_power(
         design=design,
         transfer_type="three_way",
         conditional_power=float(cond_mean_pwr),
-        assurance_power=float(assur_mean_pwr),
         precision_power=prec_out,
         joint_power=float(joint_out),
         se_by_comparison=se_map,
@@ -1354,7 +1602,6 @@ def generate_power_curve_vs_bias(
             {
                 "true_bias": float(b),
                 "conditional_power": res.conditional_power,
-                "assurance_power": res.assurance_power,
                 "joint_power": res.joint_power,
             }
         )
@@ -1402,7 +1649,6 @@ def search_candidate_designs(
                         "total_obs": cand.total_observations(n_sites),
                         "unique_items": cand.total_unique_items(),
                         "conditional_power": res.conditional_power,
-                        "assurance_power": res.assurance_power,
                         "precision_power": res.precision_power,
                         "joint_power": res.joint_power,
                         "meets_target": meets_target,

@@ -64,8 +64,6 @@ class SiteUncertainty:
     source: SourceKind = "manual"
     n_observations: int | None = None
     ip_df_override: float | None = None
-    copied_from_site: str | None = None
-    copied_inflation: float = 1.0
 
     @property
     def intermediate_precision_sd(self) -> float:
@@ -174,8 +172,6 @@ class EquivalenceCriteria:
     max_sd_ratio: float = 1.5  # Upper bound on sigma_receiving / sigma_reference
     precision_alpha: float = 0.05  # One-sided alpha (or 1 - posterior prob threshold for 3-way)
 
-    # Prior SD uncertainty propagation (assurance / predictive power)
-    use_assurance_power: bool = True
     n_mc_sims: int = 2000
     random_seed: int = 42
 
@@ -193,7 +189,6 @@ class PowerResult:
     design: DesignSpec
     transfer_type: TransferType
     conditional_power: float
-    assurance_power: float
     precision_power: float | None
     joint_power: float
     se_by_comparison: dict[str, float]
@@ -268,8 +263,6 @@ class TransferPlan:
                 source=v["source"],
                 n_observations=v["n_observations"],
                 ip_df_override=v["ip_df_override"],
-                copied_from_site=v["copied_from_site"],
-                copied_inflation=float(v["copied_inflation"]),
             )
             for k, v in data["sites"].items()
         }

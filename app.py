@@ -166,7 +166,7 @@ def _render_terminology_guide() -> None:
 - **Replicates (Within-Run Repetitions):** Repeated preparations or measurements of the **same item within the same run** under repeatability conditions (same analyst, day, and calibration).
   - **Repeatability SD ($\\sigma_{\\text{rep}}$):** Pure within-run measurement noise.
 - **Intermediate Precision SD ($\\sigma_{\\text{IP}}$):** Total within-site reproducibility, $\\sigma_{\\text{IP}} = \\sqrt{\\sigma_{\\text{run}}^2 + \\sigma_{\\text{rep}}^2}$.
-- **Degrees of Freedom (df):** Sample size behind a historical SD estimate (e.g., $n - 1$). Smaller df means greater uncertainty about the true variance, which lowers **Assurance Power**.
+- **Degrees of Freedom (df):** Sample size behind a historical SD estimate (e.g., $n - 1$). In **3-way Bayesian evaluation (and planning)**, `Between-Run df` sets the strength of the informative historical Inverse-Gamma prior on between-run variance ($\\sigma_{\\text{run},s}^2$); **2-way frequentist TOST** evaluates power directly at the entered planning SDs without prior df.
             """
         )
 
@@ -379,6 +379,7 @@ def _configure_site_uncertainty(
     site_name: str,
     site_index: int,
     scale: str,
+    transfer_type: str,
     data_summary: DataEstimationSummary | None,
     ref_site: SiteUncertainty | None,
 ) -> SiteUncertainty:
@@ -420,8 +421,7 @@ def _configure_site_uncertainty(
     )
 
     if mode.startswith("Copy from") and ref_site is not None:
-        cp1, cp2 = st.columns([1.4, 1.0])
-        inflation = cp1.slider(
+        inflation = st.slider(
             f"Conservative SD Inflation Factor for {site_name}",
             min_value=0.5,
             max_value=2.0,
@@ -430,39 +430,42 @@ def _configure_site_uncertainty(
             key=f"site_infl_{site_index}",
             help="Multiply reference site SDs by this factor (e.g., 1.10 = assume 10% higher variability at receiving site).",
         )
-        rec_rel_df = float(
-            cp2.number_input(
-                "Receiving Site Prior Certainty (df)",
-                min_value=2.0,
-                max_value=1000.0,
-                value=8.0,
-                step=1.0,
-                key=f"site_copy_df_{site_index}",
-                help=(
-                    "Epistemic certainty about how closely this unmeasured receiving site matches "
-                    "the inflated reference SD (keeps Assurance Power honest even if Site A has huge historical df). "
-                    "Set >= 1000 to assume exact fixed ratio to Site A."
-                ),
+        if transfer_type == "three_way":
+            rec_run_df = float(
+                st.number_input(
+                    "Historical Prior df (Between-Run)",
+                    min_value=2.0,
+                    max_value=1000.0,
+                    value=4.0,
+                    step=1.0,
+                    key=f"site_copy_df_{site_index}",
+                    help=(
+                        "Prior strength (Inverse-Gamma df) on this site's Between-Run SD in 3-way Bayesian evaluation. "
+                        "Use a small df (e.g. 3–5) when copying Site A's SDs so Site A's history does not overpower "
+                        "receiving-site transfer data."
+                    ),
+                )
             )
-        )
+            rec_rep_df = float(ref_site.rep_sd.df)
+        else:
+            rec_run_df = float(ref_site.run_sd.df)
+            rec_rep_df = float(ref_site.rep_sd.df)
         return SiteUncertainty(
             site_name=site_name,
             mean=ref_site.mean,
             run_sd=VarianceComponent(
                 sd=ref_site.run_sd.sd * inflation,
-                df=rec_rel_df,
+                df=rec_run_df,
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             rep_sd=VarianceComponent(
                 sd=ref_site.rep_sd.sd * inflation,
-                df=rec_rel_df,
+                df=rec_rep_df,
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             source="copied",
-            copied_from_site=ref_site.site_name,
-            copied_inflation=float(inflation),
         )
 
     data_site_obj: SiteUncertainty | None = None
@@ -814,6 +817,7 @@ def main() -> None:
                         site_name=sname,
                         site_index=idx,
                         scale=cfg["scale"],
+                        transfer_type=cfg["transfer_type"],
                         data_summary=data_summary,
                         ref_site=ref_site_obj if idx > 0 else None,
                     )
@@ -1023,15 +1027,6 @@ def main() -> None:
                         )
                     )
 
-                use_assurance = st.checkbox(
-                    "Propagate Historical df Uncertainty (Assurance Power)",
-                    value=True,
-                    help=(
-                        "Integrates power over the Scaled-Inv-χ² uncertainty of historical SD estimates "
-                        "given their degrees of freedom (df). More realistic than plug-in power when df is small."
-                    ),
-                )
-
             criteria = EquivalenceCriteria(
                 transfer_type=cfg["transfer_type"],
                 scale=cfg["scale"],
@@ -1047,7 +1042,6 @@ def main() -> None:
                 include_precision_check=include_prec,
                 max_sd_ratio=max_sd_ratio,
                 precision_alpha=prec_alpha,
-                use_assurance_power=use_assurance,
                 n_mc_sims=n_mc_sims,
             )
 
@@ -1145,9 +1139,9 @@ def main() -> None:
                 delta_color="normal",
             )
             m2.metric(
-                "Conditional Power",
+                "Mean Power",
                 f"{power_res.conditional_power:.1%}",
-                help="Mean equivalence power evaluated at point estimates of SDs.",
+                help="Mean equivalence power at the entered planning SDs.",
             )
             tot_obs = design.total_observations(n_sites)
             tot_lots = design.total_unique_items()
@@ -1308,12 +1302,11 @@ def main() -> None:
                     "n_reps",
                     "total_obs",
                     "conditional_power",
-                    "assurance_power",
                     "joint_power",
                     "meets_target",
                 ]
                 disp_df = grid_df[disp_cols].head(12).copy()
-                for pc in ("conditional_power", "assurance_power", "joint_power"):
+                for pc in ("conditional_power", "joint_power"):
                     disp_df[pc] = (disp_df[pc] * 100.0).map(lambda x: f"{x:.1f}%")
                 st.dataframe(disp_df, width="stretch", hide_index=True)
 
@@ -1858,8 +1851,8 @@ def main() -> None:
                         st.markdown("#### Prior Sensitivity Check")
                         st.caption(
                             "Re-evaluates the exact same dataset under Baseline, Wider / Skeptical for Equivalence "
-                            "(2.5× τ, 2.5× SD scale — less shrinkage toward 0, conservative stress test), and "
-                            "Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.7× SD scale) priors to confirm conclusions are data-driven."
+                            "(2.5× τ, 2.0× SD scale — less shrinkage toward 0, conservative stress test), and "
+                            "Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.5× SD scale) priors to confirm conclusions are data-driven."
                         )
                         if (
                             eval_raw_df is not None

@@ -111,20 +111,10 @@ def plot_power_curve_vs_bias(
             x=x_vals,
             y=curve_df["conditional_power"] * 100.0,
             mode="lines+markers",
-            name="Conditional Power (point SDs)",
+            name="Mean Equivalence Power",
             line=dict(color="#2E86AB", width=2.5),
         )
     )
-    if criteria.use_assurance_power:
-        fig.add_trace(
-            go.Scatter(
-                x=x_vals,
-                y=curve_df["assurance_power"] * 100.0,
-                mode="lines+markers",
-                name="Assurance Power (with prior df)",
-                line=dict(color="#F18F01", width=2.5, dash="dash"),
-            )
-        )
     if criteria.include_precision_check:
         fig.add_trace(
             go.Scatter(

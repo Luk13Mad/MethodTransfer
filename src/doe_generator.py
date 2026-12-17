@@ -259,8 +259,7 @@ def generate_protocol_markdown(plan: TransferPlan, run_sheet: pd.DataFrame) -> s
                 "## 3. Power Analysis Summary",
                 "",
                 f"- **Target Power:** {c.target_power:.1%}",
-                f"- **Conditional Mean Power (at point SDs):** {pr.conditional_power:.1%}",
-                f"- **Assurance Mean Power (propagating prior df):** {pr.assurance_power:.1%}",
+                f"- **Mean Equivalence Power:** {pr.conditional_power:.1%}",
             ]
         )
         if pr.precision_power is not None:
@@ -331,8 +330,7 @@ def export_doe_to_excel_bytes(plan: TransferPlan, run_sheet: pd.DataFrame) -> by
         ("Total Unique Items", d.total_unique_items()),
         ("Total Observations", len(run_sheet)),
         ("Target Power", f"{plan.criteria.target_power:.1%}"),
-        ("Conditional Power", f"{pr.conditional_power:.1%}" if pr else "N/A"),
-        ("Assurance Power", f"{pr.assurance_power:.1%}" if pr else "N/A"),
+        ("Mean Power", f"{pr.conditional_power:.1%}" if pr else "N/A"),
         ("Joint Power", f"{pr.joint_power:.1%}" if pr else "N/A"),
     ]
     for idx, (k, v) in enumerate(summary_rows, start=3):

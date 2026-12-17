@@ -17,10 +17,9 @@ An interactive **Streamlit** application for statistical planning, Design of Exp
 - Supports both **Absolute scale** (`±Δ` or asymmetric `[L, U]`) and **Relative / % scale** (log-transformed / Geometric Mean Ratio).
 
 ### 2. Power Analysis & DoE Optimization (Tab 2)
-- **Two-Way Transfer (TOST):** Exact vectorized 64-point Gauss–Legendre (Owen's Q) TOST power with Welch–Satterthwaite experimental df, boundary Type I error check, and optional exact $F$-test precision comparability power.
-- **Three-Way Parallel Transfer (Bayesian LMM):** Vectorized hierarchical Monte Carlo ROPE power ($P(L < \delta < U \mid \text{data}) \ge p_{\text{ROPE}}$) capturing shared reference-site correlation and prior shrinkage for either **vs. Reference** (`B vs A`, `C vs A`) or **All Pairwise** (`B vs A`, `C vs A`, `C vs B`).
+- **Two-Way Transfer (TOST):** Vectorized orthogonal-MS REML-analog simulation matching Tab 4 REML Fisher-information Satterthwaite df and boundary behavior (exact 64-point Gauss–Legendre Owen's Q quadrature for pure single-component / paired-$t$ cases), boundary Type I error check, and optional Burdick–Graybill Modified Large Sample (MLS) precision comparability power.
+- **Three-Way Parallel Transfer (Bayesian LMM):** Vectorized sufficient-statistic Bayesian Self-Normalized Importance Sampling (SNIS) matching Tab 4 PyMC NUTS 1-to-1—using historical `InverseGamma` priors on between-run variance across all $R \ge 1$, margin-anchored $\text{Half-}t_4$ repeatability/interaction priors, and exact ROPE + precision posterior integration for either **vs. Reference** (`B vs A`, `C vs A`) or **All Pairwise** (`B vs A`, `C vs A`, `C vs B`).
 - **Balanced Paired Designs:** Supports shared-lot **Crossed vs. Nested** run structures across all participating sites.
-- **Assurance (Predictive) Power:** Propagates historical `df` uncertainty via Scaled-Inverse-$\chi^2$ draws.
 - **Variance Budget & Grid Search:** Exact variance-budget breakdown showing which component drives $\text{Var}(\hat{\delta})$, operating characteristic curves, and an automated balanced DoE grid search.
 
 ### 3. Executable DoE & Export (Tab 3)
@@ -33,8 +32,8 @@ An interactive **Streamlit** application for statistical planning, Design of Exp
 
 ### 4. Statistical Evaluation (Tab 4)
 - Evaluates the active plan or an uploaded `.json` plan alongside a completed `.csv`/`.xlsx` run-sheet (auto-reading `Master_Run_Sheet`, with column-mapping fallback and built-in demo data simulation).
-- **Two-Way Hierarchical REML TOST:** Exact REML Linear Mixed Model with REML Fisher-information Satterthwaite df, TOST 90% CI & max $p$-value, and optional precision $F$-test SD-ratio upper confidence bound.
-- **Three-Way Bayesian LMM (PyMC + ArviZ):** Non-centered hierarchical LMM sampled via **PyMC NUTS (NUMBA)** with Gelman $\text{Half-}t_4$ SD priors, optional **robust Student-$t$ likelihood**, official **ArviZ** 95% HDI, ROPE probabilities, rank-normalized $\widehat{R}$, Bulk/Tail ESS, NUTS divergences, **Posterior Predictive Checks (PPC)**, and 1-click **Prior Sensitivity Analysis** across Baseline, Wider, and Tighter priors.
+- **Two-Way Hierarchical REML TOST:** Exact REML Linear Mixed Model (within-cell scaled with analytic REML gradients) with REML Fisher-information Satterthwaite df, TOST 90% CI & max $p$-value, and optional Burdick–Graybill Modified Large Sample (MLS) precision SD-ratio upper confidence bound.
+- **Three-Way Bayesian LMM (PyMC + ArviZ):** Non-centered hierarchical LMM sampled via **PyMC NUTS (NUMBA)** with margin-anchored Gelman $\text{Half-}t_4$ SD priors, informative historical $\text{InverseGamma}(\nu_s/2, \nu_s s_{0,s}^2/2)$ between-run priors across all $R \ge 1$, symmetric Helmert `all_pairwise` contrast priors, optional **robust Student-$t$ likelihood** ($\nu_{\text{obs}} > 2$), official **ArviZ** 95% HDI, ROPE probabilities, rank-normalized $\widehat{R}$, Bulk/Tail ESS, NUTS divergences, **Posterior Predictive Checks (PPC)**, and 1-click **Prior Sensitivity Analysis** across Baseline, Wider, and Tighter priors.
 - **Residual Variance Toggle:** Choose between **per-site (heteroscedastic)** and **pooled (homoscedastic)** residual variance in both 2-way and 3-way evaluators.
 - Interactive Plotly forest plots, item × site profiles, posterior ROPE densities, PPC overlays, MCMC trace & `arviz.summary` tables, residual Q-Q plots, and downloadable **Evaluation Reports (`.md`, `.json`, `.csv`)**.
 

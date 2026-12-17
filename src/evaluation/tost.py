@@ -34,6 +34,7 @@ from src.evaluation.interface import (
     MethodTransferEvaluator,
 )
 from src.models import TransferPlan
+from src.power_analysis import compute_mls_precision_test
 
 
 def _clean_evaluation_df(
@@ -93,6 +94,7 @@ def _fit_two_way_reml_lmm(
     site_rec: str,
     pooled_residual_variance: bool = False,
     planned_run_sds: dict[str, float] | None = None,
+    planned_si_sd: float = 0.0,
 ) -> dict[str, Any]:
     """Fit exact REML Linear Mixed Model for a balanced paired 2-way transfer with Satterthwaite df.
 
@@ -150,18 +152,26 @@ def _fit_two_way_reml_lmm(
         sd_item = math.sqrt(var_item_net)
         sd_rep = sd_diff / math.sqrt(2.0)
         paired_notes = ["Exact paired t-test reduction (1 observation per item per site)."]
+        mean_identifiable = True
         if planned_run_sds:
             for s_name, n_r_s in [(site_ref, n_runs_ref), (site_rec, n_runs_rec)]:
                 if n_r_s == 1 and planned_run_sds.get(s_name, 0.0) > 0:
+                    mean_identifiable = False
                     paired_notes.append(
                         f"CRITICAL ({s_name}): Planned Between-Run SD > 0 but only 1 distinct run_id was "
                         "observed. Any single-run shift is confounded with fixed site bias (not residual error), "
-                        "so standalone frequentist TOST cannot control Type I error."
+                        "so standalone frequentist TOST is unidentifiable and cannot control Type I error."
                     )
+        if len(all_items) == 1 and planned_si_sd > 0:
+            mean_identifiable = False
+            paired_notes.append(
+                f"CRITICAL: Only 1 item observed while planned Site×Item SD = {planned_si_sd:.4g} > 0. "
+                "Item-specific matrix bias is confounded with fixed site bias (unidentifiable)."
+            )
         return {
             "estimate": est,
-            "se": se,
-            "df": df_satt,
+            "se": se if mean_identifiable else float("nan"),
+            "df": df_satt if mean_identifiable else float("nan"),
             "beta": np.array([float(piv[site_ref].mean()), est]),
             "variance_components": {
                 "item_sd": sd_item,
@@ -173,6 +183,8 @@ def _fit_two_way_reml_lmm(
             },
             "site_ip_sds": {site_ref: sd_rep, site_rec: sd_rep},
             "site_ip_dfs": {site_ref: df_satt, site_rec: df_satt},
+            "site_mls_terms": None,
+            "mean_identifiable": mean_identifiable,
             "precision_identifiable": False,
             "fitted": fitted,
             "residuals": resid,
@@ -227,6 +239,14 @@ def _fit_two_way_reml_lmm(
             basis_mats.append(z_si @ z_si.T)
 
     # 3. Between-run random effects per site (identifiable if >= 2 distinct runs at that site & obs > runs)
+    mean_identifiable = True
+    single_run_unid = False
+    if n_items_total == 1 and planned_si_sd > 0:
+        mean_identifiable = False
+        model_notes.append(
+            f"CRITICAL: Only 1 item observed while planned Site×Item SD = {planned_si_sd:.4g} > 0. "
+            "Item-specific matrix bias is confounded with fixed site bias, so standalone frequentist TOST is unidentifiable."
+        )
     for s_tag, s_name, mask in [("ref", site_ref, is_ref), ("rec", site_rec, is_rec)]:
         sub_mask = mask > 0.5
         n_s = int(sub_mask.sum())
@@ -239,16 +259,32 @@ def _fit_two_way_reml_lmm(
             basis_mats.append(z_run_full @ z_run_full.T)
         elif n_runs_s == 1:
             if planned_run_sds and planned_run_sds.get(s_name, 0.0) > 0:
+                mean_identifiable = False
+                single_run_unid = True
                 model_notes.append(
                     f"CRITICAL ({s_name}): Planned Between-Run SD > 0, but only 1 distinct run_id was observed. "
                     "A single run's shift is confounded with fixed site bias (NOT within-site residual noise); "
-                    "standalone frequentist TOST cannot control Type I error without >= 2 runs."
+                    "standalone frequentist TOST is unidentifiable and cannot control Type I error without >= 2 runs."
                 )
             else:
                 model_notes.append(
                     f"{s_name} has only 1 distinct run_id; any unmodeled between-run shift is confounded "
                     "with fixed site bias rather than residual error."
                 )
+
+    nested_r1_unid_prec = bool(
+        runs_collinear_with_si
+        and (
+            planned_run_sds is None
+            or any(planned_run_sds.get(sn, 0.0) > 0 for sn in (site_ref, site_rec))
+        )
+    )
+    precision_identifiable = not (single_run_unid or nested_r1_unid_prec)
+    if nested_r1_unid_prec:
+        model_notes.append(
+            "Precision comparability unidentifiable: each (site, item) cell has 1 unique run (nested R=1) "
+            "with planned Between-Run SD > 0, so per-site run variance cannot be separated from item / site×item variance."
+        )
 
     # 4. Within-run / residual variance (pooled homoscedastic OR per-site heteroscedastic)
     if pooled_residual_variance:
@@ -265,8 +301,28 @@ def _fit_two_way_reml_lmm(
 
     k_total = len(comp_names)
 
-    y_var_scale = max(float(np.var(y, ddof=1)), 1e-10)
-    min_resid_var = y_var_scale * 1e-6
+    y_var_scale = max(float(np.var(y, ddof=1)), 1e-18)
+    y_mean = float(np.mean(y))
+    if n > n_si_cells and n_si_cells >= 2:
+        si_m_row = df.groupby(["site", "item_id"])["_y"].transform("mean").to_numpy(dtype=float)
+        w_raw = float(np.sum((y - si_m_row) ** 2) / float(n - n_si_cells))
+    elif n_items_total >= 2 and n > n_items_total + 1:
+        site_m_row = df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
+        item_m_row = df.groupby("item_id")["_y"].transform("mean").to_numpy(dtype=float)
+        w_raw = float(np.sum((y - site_m_row - item_m_row + y_mean) ** 2) / float(max(n - n_items_total - 1, 1)))
+    else:
+        s_m_row = df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
+        w_raw = float(np.sum((y - s_m_row) ** 2) / float(max(n - 2, 1)))
+    within_var_scale = max(w_raw, 1e-12 * max(y_var_scale, 1.0), 1e-18)
+    min_resid_var = within_var_scale * 1e-6
+
+    comp_scales = np.array(
+        [
+            max(y_var_scale - within_var_scale, within_var_scale) if cname == "item_var" else within_var_scale
+            for cname in comp_names
+        ],
+        dtype=float,
+    )
 
     def build_v(theta: np.ndarray) -> np.ndarray:
         V = np.zeros((n, n), dtype=float)
@@ -275,54 +331,65 @@ def _fit_two_way_reml_lmm(
                 V += val * mat
         return V
 
-    def reml_nll(theta: np.ndarray) -> float:
-        # Exact REML profile negative log-likelihood (Patterson & Thompson, 1971), up to constant:
-        #   -ell_REML(theta) = 0.5 * [ log|V| + log|X^T V^-1 X| + (y - X beta_hat)^T V^-1 (y - X beta_hat) ]
-        # Factoring V = L L^T and whitening (UX = L^-1 X, uy = L^-1 y) computes all three terms
-        # stably without forming V^-1 explicitly: X^T V^-1 X = UX^T UX, r^T V^-1 r = ||uy - UX beta||^2.
+    eye_n = np.eye(n, dtype=float)
+
+    def reml_nll_and_grad(theta_tilde: np.ndarray) -> tuple[float, np.ndarray]:
+        theta = np.maximum(theta_tilde * comp_scales, 0.0)
         V = build_v(theta)
         try:
             L = np.linalg.cholesky(V)
         except np.linalg.LinAlgError:
-            return 1e12
+            return 1e12, np.zeros(k_total, dtype=float)
         logdet_V = 2.0 * float(np.sum(np.log(np.diag(L))))
-        UX = np.linalg.solve(L, X)
-        uy = np.linalg.solve(L, y)
+        L_inv = np.linalg.solve(L, eye_n)
+        UX = L_inv @ X
+        uy = L_inv @ y
         XtVinvX = UX.T @ UX
         try:
             Lx = np.linalg.cholesky(XtVinvX)
         except np.linalg.LinAlgError:
-            return 1e12
+            return 1e12, np.zeros(k_total, dtype=float)
         logdet_X = 2.0 * float(np.sum(np.log(np.diag(Lx))))
-        XtVinvy = UX.T @ uy
-        beta = np.linalg.solve(XtVinvX, XtVinvy)
+        beta = np.linalg.solve(XtVinvX, UX.T @ uy)
         resid_u = uy - UX @ beta
         quad = float(resid_u @ resid_u)
-        return 0.5 * (logdet_V + logdet_X + quad)
+        nll = 0.5 * (logdet_V + logdet_X + quad)
 
-    # Initial guess from rough within/between variance scale
-    init_theta = np.full(k_total, y_var_scale * 0.2, dtype=float)
-    if pooled_residual_variance:
-        init_theta[resid_indices[0]] = max(y_var_scale * 0.4, min_resid_var * 10)
-    else:
-        init_theta[resid_indices[0]] = max(float(np.var(y[is_ref > 0.5], ddof=1)) * 0.5, min_resid_var * 10)
-        init_theta[resid_indices[1]] = max(float(np.var(y[is_rec > 0.5], ddof=1)) * 0.5, min_resid_var * 10)
+        V_inv = L_inv.T @ L_inv
+        C_beta = np.linalg.inv(XtVinvX)
+        V_inv_X = V_inv @ X
+        P = V_inv - V_inv_X @ C_beta @ V_inv_X.T
+        py = L_inv.T @ resid_u
+        grad = np.empty(k_total, dtype=float)
+        for idx, G_a in enumerate(basis_mats):
+            tr_PG = float(np.sum(P * G_a))
+            py_G_py = float(py @ (G_a @ py))
+            grad[idx] = 0.5 * (tr_PG - py_G_py) * comp_scales[idx]
+        return nll, grad
 
-    bounds = []
-    for idx in range(k_total):
+    init_tilde = np.empty(k_total, dtype=float)
+    bounds_tilde: list[tuple[float, float]] = []
+    for idx, cname in enumerate(comp_names):
+        hi_bound = max(1000.0, (20.0 * y_var_scale) / comp_scales[idx])
         if idx in resid_indices:
-            bounds.append((min_resid_var, y_var_scale * 20.0))
+            init_tilde[idx] = 0.5
+            bounds_tilde.append((1e-6, hi_bound))
+        elif cname == "item_var":
+            init_tilde[idx] = 1.0
+            bounds_tilde.append((0.0, hi_bound))
         else:
-            bounds.append((0.0, y_var_scale * 20.0))
+            init_tilde[idx] = 0.25
+            bounds_tilde.append((0.0, hi_bound))
 
     opt = optimize.minimize(
-        reml_nll,
-        x0=init_theta,
+        reml_nll_and_grad,
+        x0=init_tilde,
+        jac=True,
         method="L-BFGS-B",
-        bounds=bounds,
-        options={"ftol": 1e-11, "gtol": 1e-8, "maxiter": 400},
+        bounds=bounds_tilde,
+        options={"ftol": 1e-9, "gtol": 1e-7, "maxiter": 400},
     )
-    theta_hat = np.maximum(opt.x, 0.0)
+    theta_hat = np.maximum(opt.x * comp_scales, 0.0)
     for r_i in resid_indices:
         theta_hat[r_i] = max(theta_hat[r_i], min_resid_var)
 
@@ -348,12 +415,12 @@ def _fit_two_way_reml_lmm(
     active_idx = [
         i
         for i in range(k_total)
-        if (i in resid_indices or theta_hat[i] > y_var_scale * 1e-7)
+        if (i in resid_indices or theta_hat[i] > comp_scales[i] * 1e-7)
     ]
     boundary_zero_names = [
         comp_names[i]
         for i in range(k_total)
-        if i not in resid_indices and theta_hat[i] <= y_var_scale * 1e-7
+        if i not in resid_indices and theta_hat[i] <= comp_scales[i] * 1e-7
     ]
     if boundary_zero_names:
         model_notes.append(
@@ -467,10 +534,24 @@ def _fit_two_way_reml_lmm(
         else:
             site_ip_dfs[s_name] = df_anova_ip
 
+    # Extract balanced orthogonal ANOVA MS terms for Burdick-Graybill MLS precision check
+    site_mls_terms: dict[str, list[tuple[float, float]]] = {}
+    for s_name, ip_var_s in [(site_ref, ip_var_ref), (site_rec, ip_var_rec)]:
+        sub_s = df.loc[df["site"] == s_name]
+        df_s_ip = site_ip_dfs[s_name]
+        if pooled_residual_variance:
+            site_mls_terms[s_name] = [(max(ip_var_s, 1e-30), max(df_s_ip, 1.0))]
+        else:
+            site_mls_terms[s_name] = _extract_site_mls_ms_terms(
+                sub_s=sub_s,
+                ip_var_reml=ip_var_s,
+                df_reml_ip=df_s_ip,
+            )
+
     return {
         "estimate": est,
-        "se": se,
-        "df": df_satt,
+        "se": se if mean_identifiable else float("nan"),
+        "df": df_satt if mean_identifiable else float("nan"),
         "beta": beta_hat,
         "variance_components": {
             "item_sd": math.sqrt(max(v_item, 0.0)),
@@ -485,12 +566,73 @@ def _fit_two_way_reml_lmm(
             site_rec: math.sqrt(max(ip_var_rec, 0.0)),
         },
         "site_ip_dfs": site_ip_dfs,
-        "precision_identifiable": True,
+        "site_mls_terms": site_mls_terms,
+        "mean_identifiable": mean_identifiable,
+        "precision_identifiable": precision_identifiable,
         "fitted": fitted,
         "residuals": cond_resid,
         "reml_converged": bool(opt.success),
         "model_notes": model_notes,
     }
+
+
+def _extract_site_mls_ms_terms(
+    sub_s: pd.DataFrame,
+    ip_var_reml: float,
+    df_reml_ip: float,
+) -> list[tuple[float, float]]:
+    """Extract orthogonal ANOVA (c_k * MS_k, df_k) terms on `_y` for MLS precision ratio tests."""
+    n_runs_s = int(sub_s["run_id"].nunique())
+    n_items_s = int(sub_s["item_id"].nunique())
+    if n_runs_s < 2:
+        return [(max(ip_var_reml, 1e-30), max(df_reml_ip, 1.0))]
+
+    cell_sizes = sub_s.groupby(["item_id", "run_id"]).size()
+    nk = int(cell_sizes.iloc[0])
+    y_s = sub_s["_y"].to_numpy(dtype=float)
+
+    # Balanced crossed design: every (item, run) cell has nk replicates
+    if len(cell_sizes) == n_items_s * n_runs_s and bool((cell_sizes == nk).all()):
+        df_run = float(n_runs_s - 1)
+        df_rep = float(max(n_items_s * n_runs_s * nk - n_items_s - n_runs_s + 1, 0))
+        m_run = float(n_items_s * nk)
+        site_mean = float(np.mean(y_s))
+        item_m_row = sub_s.groupby("item_id")["_y"].transform("mean").to_numpy(dtype=float)
+        run_m_row = sub_s.groupby("run_id")["_y"].transform("mean").to_numpy(dtype=float)
+        run_means = sub_s.groupby("run_id")["_y"].mean().to_numpy(dtype=float)
+        ms_run = float(m_run * np.sum((run_means - site_mean) ** 2) / df_run)
+        if df_rep > 0:
+            ms_rep = float(np.sum((y_s - item_m_row - run_m_row + site_mean) ** 2) / df_rep)
+            c1 = 1.0 / m_run
+            c2 = 1.0 - c1
+            return [(max(c1 * ms_run, 1e-30), df_run), (max(c2 * ms_rep, 1e-30), df_rep)]
+        return [(max(ms_run, 1e-30), df_run)]
+
+    # Balanced nested design with R >= 2 runs per item
+    runs_per_item = sub_s.groupby("item_id")["run_id"].nunique()
+    nr_nested = int(runs_per_item.iloc[0]) if len(runs_per_item) > 0 else 0
+    if (
+        bool((cell_sizes == nk).all())
+        and len(cell_sizes) == n_runs_s
+        and bool((runs_per_item == nr_nested).all())
+        and nr_nested >= 2
+    ):
+        df_run = float(n_items_s * (nr_nested - 1))
+        df_rep = float(n_items_s * nr_nested * (nk - 1))
+        cell_m_row = sub_s.groupby(["item_id", "run_id"])["_y"].transform("mean").to_numpy(dtype=float)
+        item_means_idx = sub_s.groupby("item_id")["_y"].mean()
+        cell_means_idx = sub_s.groupby(["item_id", "run_id"])["_y"].mean()
+        item_for_cell = cell_means_idx.index.get_level_values(0).map(item_means_idx).to_numpy(dtype=float)
+        ms_run = float(nk * np.sum((cell_means_idx.to_numpy(dtype=float) - item_for_cell) ** 2) / df_run)
+        if nk >= 2 and df_rep > 0:
+            ms_rep = float(np.sum((y_s - cell_m_row) ** 2) / df_rep)
+            c1 = 1.0 / float(nk)
+            c2 = 1.0 - c1
+            return [(max(c1 * ms_run, 1e-30), df_run), (max(c2 * ms_rep, 1e-30), df_rep)]
+        return [(max(ms_run, 1e-30), df_run)]
+
+    # Fallback for unbalanced missing-row run-sheets or nested R=1 with planned run_sd=0
+    return [(max(ip_var_reml, 1e-30), max(df_reml_ip, 1.0))]
 
 
 def _compute_site_summaries(df: pd.DataFrame, site_names: list[str], scale: str) -> list[dict[str, Any]]:
@@ -574,12 +716,13 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
             site_rec=site_rec,
             pooled_residual_variance=self.pooled_residual_variance,
             planned_run_sds=planned_run_sds,
+            planned_si_sd=plan.shared_uncertainty.site_by_item_sd.sd,
         )
         warnings.extend(fit["model_notes"])
         if self.pooled_residual_variance and plan.criteria.include_precision_check:
             warnings.append(
                 "Note: Pooled residual variance constrains within-run repeatability to be equal across sites; "
-                "use heteroscedastic residuals for an unconstrained precision ratio F-test."
+                "use heteroscedastic residuals for an unconstrained precision ratio check."
             )
         if not fit["reml_converged"]:
             warnings.append("REML optimizer did not report full convergence; verify data structure and variance estimates.")
@@ -589,26 +732,32 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
         se = fit["se"]
         df_satt = fit["df"]
 
-        # TOST (Schuirmann, 1987):
-        #   H01: delta <= L  vs  H11: delta > L   ->  t_L = (est - L)/SE,  p_L = P(T_df > t_L)
-        #   H02: delta >= U  vs  H12: delta < U   ->  t_U = (U - est)/SE,  p_U = P(T_df > t_U)
-        #   Equivalence holds iff max(p_L, p_U) < alpha  <=>  100(1 - 2*alpha)% CI strictly inside (L, U).
-        t_crit = float(stats.t.ppf(1.0 - c.alpha, df_satt))
-        ci_lo = est - t_crit * se
-        ci_hi = est + t_crit * se
+        if not fit.get("mean_identifiable", True):
+            ci_lo = float("nan")
+            ci_hi = float("nan")
+            t_lower = float("nan")
+            t_upper = float("nan")
+            p_lower = 1.0
+            p_upper = 1.0
+            p_tost = 1.0
+            passed_mean = False
+        else:
+            # TOST (Schuirmann, 1987):
+            #   H01: delta <= L  vs  H11: delta > L   ->  t_L = (est - L)/SE,  p_L = P(T_df > t_L)
+            #   H02: delta >= U  vs  H12: delta < U   ->  t_U = (U - est)/SE,  p_U = P(T_df > t_U)
+            #   Equivalence holds iff max(p_L, p_U) < alpha  <=>  100(1 - 2*alpha)% CI strictly inside (L, U).
+            t_crit = float(stats.t.ppf(1.0 - c.alpha, df_satt))
+            ci_lo = est - t_crit * se
+            ci_hi = est + t_crit * se
 
-        t_lower = (est - c.lower_margin) / se
-        t_upper = (c.upper_margin - est) / se
-        p_lower = float(1.0 - stats.t.cdf(t_lower, df_satt))
-        p_upper = float(1.0 - stats.t.cdf(t_upper, df_satt))
-        p_tost = max(p_lower, p_upper)
-        passed_mean = bool((p_tost < c.alpha) and (ci_lo > c.lower_margin) and (ci_hi < c.upper_margin))
+            t_lower = (est - c.lower_margin) / se
+            t_upper = (c.upper_margin - est) / se
+            p_lower = float(1.0 - stats.t.cdf(t_lower, df_satt))
+            p_upper = float(1.0 - stats.t.cdf(t_upper, df_satt))
+            p_tost = max(p_lower, p_upper)
+            passed_mean = bool((p_tost < c.alpha) and (ci_lo > c.lower_margin) and (ci_hi < c.upper_margin))
 
-        # Optional Precision / SD Ratio F-Test for H0: sigma_rec / sigma_ref >= R_max:
-        #   Since (s_rec^2 / s_ref^2) / (sigma_rec^2 / sigma_ref^2) ~ F(df_rec, df_ref),
-        #   inverting P(F > F_{alpha, df_rec, df_ref}) = 1 - alpha with 1/F_{alpha, df_rec, df_ref} = F_{1-alpha, df_ref, df_rec}
-        #   gives the exact one-sided (1 - alpha) Upper Confidence Bound on sigma_rec / sigma_ref:
-        #     r_UCB = (s_rec / s_ref) * sqrt(F_{1-alpha}(df_ref, df_rec))  (note swapped df order!).
+        # Optional Precision / SD Ratio MLS Test (Burdick-Graybill / Ting et al., 1990) for H0: sigma_rec / sigma_ref >= R_max
         sd_ratio_est: float | None = None
         sd_ratio_ucb: float | None = None
         p_prec: float | None = None
@@ -616,29 +765,33 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
         if c.include_precision_check:
             if not fit.get("precision_identifiable", True):
                 warnings.append(
-                    "Precision comparability check failed/unidentifiable: with 1 observation per item per site "
-                    "in a 2-way paired study, individual site IP SDs cannot be separated from paired differences alone."
+                    "Precision comparability check failed (unidentifiable): per-site intermediate precision SDs "
+                    "cannot be separated with the observed run/item structure."
                 )
                 sd_ratio_est = float("nan")
                 sd_ratio_ucb = float("nan")
                 p_prec = 1.0
                 passed_prec = False
             else:
-                sd_ref = fit["site_ip_sds"][site_ref]
-                sd_rec = fit["site_ip_sds"][site_rec]
-                df_ref = fit["site_ip_dfs"][site_ref]
-                df_rec = fit["site_ip_dfs"][site_rec]
-                if sd_ref > 0:
-                    sd_ratio_est = sd_rec / sd_ref
-                    f_ucb = float(stats.f.ppf(1.0 - c.precision_alpha, df_ref, df_rec))
-                    sd_ratio_ucb = sd_ratio_est * math.sqrt(f_ucb)
-                    p_prec = float(stats.f.cdf((sd_ratio_est / c.max_sd_ratio) ** 2, df_rec, df_ref))
-                    passed_prec = bool(sd_ratio_ucb < c.max_sd_ratio)
+                mls_terms = fit.get("site_mls_terms")
+                if mls_terms and site_ref in mls_terms and site_rec in mls_terms:
+                    sd_ratio_est, sd_ratio_ucb, p_prec, passed_prec = compute_mls_precision_test(
+                        num_terms=mls_terms[site_rec],
+                        den_terms=mls_terms[site_ref],
+                        max_sd_ratio=c.max_sd_ratio,
+                        alpha=c.precision_alpha,
+                    )
                 else:
-                    sd_ratio_est = float("inf") if sd_rec > 0 else 1.0
-                    sd_ratio_ucb = sd_ratio_est
-                    p_prec = 1.0 if sd_rec > 0 else 0.0
-                    passed_prec = bool(sd_rec == 0)
+                    sd_ref = fit["site_ip_sds"][site_ref]
+                    sd_rec = fit["site_ip_sds"][site_rec]
+                    df_ref = fit["site_ip_dfs"][site_ref]
+                    df_rec = fit["site_ip_dfs"][site_rec]
+                    sd_ratio_est, sd_ratio_ucb, p_prec, passed_prec = compute_mls_precision_test(
+                        num_terms=[(sd_rec ** 2, df_rec)],
+                        den_terms=[(sd_ref ** 2, df_ref)],
+                        max_sd_ratio=c.max_sd_ratio,
+                        alpha=c.precision_alpha,
+                    )
 
         comp = ComparisonOutcome(
             comparison=f"{site_rec} vs {site_ref}",

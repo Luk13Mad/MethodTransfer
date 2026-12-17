@@ -95,6 +95,8 @@ def _make_plan(
 
 def test_two_way_tost_exact_paired_t_reduction():
     plan = _make_plan("two_way", scale="absolute")
+    for su in plan.sites.values():
+        su.run_sd = VarianceComponent(sd=0.0, df=20.0)
     plan.design = DesignSpec(n_items=8, n_runs=1, n_reps=1)
 
     rng = np.random.default_rng(7)
@@ -173,7 +175,7 @@ def test_three_way_bayesian_lmm_convergence_pass_fail_and_missing_cells():
     # Drop a few rows at Site C to verify PyMC handles missing observations cleanly
     drop_idx = df_pass.index[df_pass["site"] == "Site C"][:3]
     df_pass = df_pass.drop(index=drop_idx).reset_index(drop=True)
-    ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=400, n_draws=500, target_accept=0.92)
+    ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=500, n_draws=700, target_accept=0.92)
     res_pass = ev.evaluate(plan_3, df_pass)
 
     assert "PyMC" in res_pass.method
@@ -348,12 +350,14 @@ def test_tost_collinear_and_unidentifiable_precision_guards():
     assert math.isnan(res_p.comparisons[0].sd_ratio_estimate or 0.0)
     assert any("unidentifiable" in w.lower() for w in res_p.warnings)
 
-    # 2. Nested R=1, K=2: si_var is collinear with per-site run_var and must be omitted
+    # 2. Nested R=1, K=2: si_var is collinear with per-site run_var and must be omitted;
+    #    precision comparability is also unidentifiable when planned run_sd > 0
     plan_n = _make_plan("two_way", scale="absolute", include_precision=True)
     plan_n.design = DesignSpec(n_items=4, n_runs=1, n_reps=2, run_structure="nested")
     df_n = simulate_completed_experiment(plan_n, seed=10)
     res_n = ev.evaluate(plan_n, df_n)
     assert res_n.variance_components["site_by_item_sd"] == 0.0
+    assert res_n.passed_precision_all is False
     assert any("collinear" in w.lower() for w in res_n.warnings)
 
     # 3. Missing data leaves Site A with 1 obs/item while Site B has 2x2: si_var collinear with rep_var_ref
@@ -369,3 +373,104 @@ def test_tost_collinear_and_unidentifiable_precision_guards():
     res_u = ev.evaluate(plan_u, df_u_missing)
     assert res_u.variance_components["site_by_item_sd"] == 0.0
     assert any("collinear" in w.lower() for w in res_u.warnings)
+
+
+def test_reml_scaling_analytic_grad_unidentifiability_and_mls():
+    """Verify REML scaling with huge item_sd, 2-way unidentifiability guards, and MLS precision duality."""
+    ev = TwoWayTOSTEvaluator()
+
+    # 1. REML stress test: item_sd=50, run_sd=0.01, rep_sd=0.01 (I=5, R=4, K=3)
+    sites_s = {
+        n: SiteUncertainty(n, 1000.0, VarianceComponent(0.01, 20.0), VarianceComponent(0.01, 20.0))
+        for n in ("Site A", "Site B")
+    }
+    sh_s = SharedUncertainty(VarianceComponent(50.0, 20.0), VarianceComponent(0.0, 20.0))
+    plan_s = TransferPlan.create(
+        "Stress",
+        "Assay",
+        "u",
+        "two_way",
+        sites_s,
+        sh_s,
+        EquivalenceCriteria("two_way", lower_margin=-0.1, upper_margin=0.1),
+        DesignSpec(5, 4, 3, "crossed"),
+    )
+    df_s = simulate_completed_experiment(plan_s, true_bias_b=0.005, seed=77)
+    res_s = ev.evaluate(plan_s, df_s)
+    assert res_s.diagnostics["reml_converged"] is True
+    assert res_s.variance_components["item_sd"] > 20.0
+    assert res_s.variance_components["rep_sd (Site A)"] < 0.03
+    assert res_s.variance_components["rep_sd (Site B)"] < 0.03
+    assert res_s.comparisons[0].se_or_sd < 0.05
+    assert res_s.overall_pass is True
+
+    # 2. Crossed R=1 with planned run_sd > 0 MUST FAIL standalone 2-way TOST
+    plan_r1 = _make_plan("two_way", scale="absolute")
+    plan_r1.design = DesignSpec(n_items=6, n_runs=1, n_reps=2, run_structure="crossed")
+    df_r1 = simulate_completed_experiment(plan_r1, true_bias_b=0.0, seed=19)
+    res_r1 = ev.evaluate(plan_r1, df_r1)
+    assert res_r1.passed_mean_all is False
+    assert res_r1.overall_pass is False
+    assert math.isnan(res_r1.comparisons[0].se_or_sd)
+
+    # 3. Single shared item (I=1) with planned site_by_item_sd > 0 MUST FAIL standalone 2-way TOST
+    plan_i1 = _make_plan("two_way", scale="absolute")
+    plan_i1.shared_uncertainty = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(0.3, 20.0))
+    plan_i1.design = DesignSpec(n_items=1, n_runs=4, n_reps=2, run_structure="crossed")
+    df_i1 = simulate_completed_experiment(plan_i1, true_bias_b=0.0, seed=23)
+    res_i1 = ev.evaluate(plan_i1, df_i1)
+    assert res_i1.passed_mean_all is False
+    assert res_i1.overall_pass is False
+
+    # 4. MLS precision check consistency: p_prec < alpha <=> sd_ratio_upper_bound < max_sd_ratio
+    from src.power_analysis import compute_mls_precision_test
+
+    est_m, ucb_m, p_m, pass_m = compute_mls_precision_test(
+        num_terms=[(0.12, 3.0), (0.08, 12.0)],
+        den_terms=[(0.10, 3.0), (0.09, 12.0)],
+        max_sd_ratio=2.2,
+        alpha=0.05,
+    )
+    assert pass_m == (ucb_m < 2.2) == (p_m < 0.05)
+
+    # Single-MS MLS reduces identically to single-F test
+    est_1, ucb_1, p_1, pass_1 = compute_mls_precision_test(
+        num_terms=[(0.25, 10.0)],
+        den_terms=[(0.20, 12.0)],
+        max_sd_ratio=2.0,
+        alpha=0.05,
+    )
+    expected_ucb_1 = math.sqrt(0.25 / 0.20) * math.sqrt(float(stats.f.ppf(0.95, 12.0, 10.0)))
+    assert math.isclose(ucb_1, expected_ucb_1, rel_tol=1e-9)
+    assert pass_1 == (ucb_1 < 2.0) == (p_1 < 0.05)
+
+
+def test_three_way_pymc_r1_precision_block_ig_prior_and_robust():
+    """Verify 3-way crossed R=1 precision block, informative run_var InverseGamma prior, and robust Student-t."""
+    plan_3 = _make_plan("three_way", scale="absolute", include_precision=True, three_way_mode="vs_reference")
+    plan_3.design = DesignSpec(n_items=3, n_runs=1, n_reps=2, run_structure="crossed")
+    df_r1 = simulate_completed_experiment(plan_3, true_bias_b=0.0, true_bias_c=0.0, seed=61)
+    ev_fast = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=250, n_draws=300, run_ppc=False)
+    res_r1 = ev_fast.evaluate(plan_3, df_r1)
+    assert res_r1.passed_precision_all is False
+    assert res_r1.overall_pass is False
+    assert math.isnan(res_r1.comparisons[0].sd_ratio_estimate or 0.0)
+    assert any("unidentifiable" in w.lower() for w in res_r1.warnings)
+
+    # R=2 uses informative historical InverseGamma prior on run_var and converges cleanly
+    plan_3.design = DesignSpec(n_items=3, n_runs=2, n_reps=2, run_structure="crossed")
+    df_r2 = simulate_completed_experiment(plan_3, true_bias_b=0.0, true_bias_c=0.0, seed=62)
+    ev_r2 = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=500, n_draws=400, target_accept=0.95, run_ppc=False)
+    res_r2 = ev_r2.evaluate(plan_3, df_r2)
+    assert any("InverseGamma" in w for w in res_r2.warnings)
+    assert res_r2.diagnostics["max_r_hat"] < 1.05
+    assert res_r2.diagnostics["min_ess"] > 200
+
+    # Robust likelihood samples nu_obs > 2 and scales ip_sd properly
+    ev_rob = ThreeWayBayesianLMMEvaluator(
+        n_chains=2, n_warmup=300, n_draws=300, target_accept=0.93, robust_likelihood=True, run_ppc=False
+    )
+    res_rob = ev_rob.evaluate(plan_3, df_r2)
+    nu_row = [r for r in res_rob.diagnostics["arviz_summary"] if r.get("index") == "nu_obs"][0]
+    assert float(nu_row["mean"]) > 2.0
+    assert any("nu_obs > 2" in w for w in res_rob.warnings)

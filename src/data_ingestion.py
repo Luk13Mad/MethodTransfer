@@ -604,8 +604,7 @@ def _estimate_single_site_components(
 
         if run_sd_est == 0.0 and not (not is_crossed_site and len(y) == clean_df.groupby([item_col, run_col]).ngroups):
             notes.append(
-                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f}); "
-                "Assurance Power treats a 0 SD as fixed unless a non-zero prior is pooled."
+                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f})."
             )
 
         item_vc = VarianceComponent(
@@ -631,8 +630,7 @@ def _estimate_single_site_components(
         run_sd_est, run_df_est, rep_sd_est, rep_df_est, ip_df_est = _one_way_random_effects_anova(y, runs)
         if run_sd_est == 0.0:
             notes.append(
-                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f}); "
-                "Assurance Power treats a 0 SD as fixed unless a non-zero prior is pooled."
+                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f})."
             )
         run_vc = VarianceComponent(
             sd=run_sd_est,
@@ -886,7 +884,7 @@ def estimate_uncertainty_from_dataframe(
             pooled_item_vc = multi_site_item_vc
         elif item_components:
             pooled_item_vc = pool_variance_components(item_components, source_label="data")
-            # Cap df at (unique lots - 1) to stay statistically honest for Assurance Power.
+            # Cap df at (unique lots - 1) to reflect unique-lot sample size.
             n_unique_items = float(work[item_col].nunique(dropna=True))
             pooled_item_vc.df = min(pooled_item_vc.df, max(n_unique_items - 1.0, 1.0))
         else:

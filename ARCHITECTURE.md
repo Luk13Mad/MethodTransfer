@@ -34,7 +34,8 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 | Domain schemas & JSON persistence | `src/models.py` (`TransferPlan`, `DesignSpec`, `EquivalenceCriteria`, `SiteUncertainty`) | Single source of truth for plan/design dataclasses and JSON persistence. |
 | Scale conversions (`%CV ↔ log_sd`, `% margin ↔ log bounds`) | `src/data_ingestion.py` (`cv_to_log_sd`, `log_sd_to_cv`, `pct_margin_to_log_bounds`) | Never reimplement $\sqrt{\ln(1+\text{CV}^2)}$ or ratio-to-log formulas elsewhere. |
 | Variance pooling (df-weighted SS) | `src/data_ingestion.py` (`pool_variance_components`) | Reuse directly for any multi-source variance combination. |
-| Balanced paired contrast variance | `_pairwise_contrast_variance_batch` in `src/power_analysis.py` | Shared by conditional power and assurance power. |
+| Balanced paired contrast variance | `_pairwise_contrast_variance_batch` in `src/power_analysis.py` | Exact closed-form balanced paired contrast variance. |
+| Burdick–Graybill MLS precision test | `compute_mls_variance_ratio_ucb_sq` & `compute_mls_precision_test` in `src/power_analysis.py` | Shared by Tab 2 precision power and Tab 4 `TwoWayTOSTEvaluator`. |
 | Run-sheet & Evaluation column contract | `("site", "item_id", "run_id", "replicate", "observed_value")` + Excel sheet `"Master_Run_Sheet"` | Owned jointly by `src/doe_generator.py`, `src/evaluation/reporting.py`, and `REQUIRED_COLUMNS` in `tost.py`/`bayesian_lmm.py`. Never rename one without updating all four. |
 | All Plotly figures | `src/plotting.py` | Keep `app.py` free of inline `go.Figure()` construction. |
 | Evaluation summary formatting | `format_effect_value` in `src/evaluation/reporting.py` | Use for consistent native vs. `% / GMR` formatting across UI and Markdown reports. |
@@ -48,9 +49,9 @@ app.py                         (Streamlit UI shell, session-state orchestration,
    - **Exception:** `SiteUncertainty.mean` is always stored on the **native measurement scale** (so demo simulation and UI display know the native reference level).
    - UI layers convert `%CV ↔ log_sd` and `% ↔ log(ratio)` strictly at the boundary (`app.py`, `plotting.py`, `reporting.py`).
 
-2. **Planning Speed vs. Evaluation Exactness (Two Deliberate Engines for 3-Way):**
-   - **Tab 2 (Planning):** Uses fast vectorized hierarchical Monte Carlo (`_simulate_three_way_bayesian_lmm_trials` in `src/power_analysis.py`) and 64-point vectorized Gauss–Legendre quadrature (`exact_tost_power_batch`). **Never** replace Tab 2 quadrature with scalar `scipy.integrate.quad` loops or invoke PyMC NUTS inside interactive sliders/grid search—it will make Streamlit reruns take minutes.
-   - **Tab 4 (Evaluation):** Uses exact **REML LMM + Fisher-information Satterthwaite df** (`src/evaluation/tost.py`) for 2-way and **PyMC 6.5 (NUTS / NUMBA) + ArviZ 1.3** (`src/evaluation/bayesian_lmm.py`) for 3-way.
+2. **Planning Speed vs. Evaluation Exactness:**
+   - **Tab 2 (Planning):** Uses fast vectorized sufficient-statistic Bayesian SNIS (`_simulate_three_way_bayesian_lmm_trials` in `src/power_analysis.py`) for 3-way Bayesian power, vectorized REML-analog MS + MLS simulation (`_simulate_two_way_reml_and_mls`), and 64-point vectorized Gauss–Legendre quadrature (`exact_tost_power_batch`) for exact paired-$t$ / single-component 2-way cases. **Never** replace Tab 2 quadrature with scalar `scipy.integrate.quad` loops or invoke PyMC NUTS inside interactive sliders/grid search—it will make Streamlit reruns take minutes.
+   - **Tab 4 (Evaluation):** Uses exact **within-cell scaled REML LMM (analytic gradient) + Fisher-information Satterthwaite df + MLS precision** (`src/evaluation/tost.py`) for 2-way and **PyMC 6.5 (NUTS / NUMBA) + ArviZ 1.3** (`src/evaluation/bayesian_lmm.py`) for 3-way.
 
 3. **PyMC / PyTensor / ArviZ 1.3+ Runtime Invariants (`src/evaluation/bayesian_lmm.py`):**
    - `PYTENSOR_FLAGS` **must** point to a writable cache directory **before** `import pymc` (avoids `~/.pytensor` permission errors in sandboxes/CI).

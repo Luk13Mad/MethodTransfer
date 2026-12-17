@@ -14,9 +14,10 @@ CRITICAL RUNTIME & STATISTICAL INVARIANTS (DO NOT VIOLATE):
    - `mode="NUMBA"` eliminates C-compiler toolchain requirements while sampling in seconds.
 3. Non-centered parameterizations (`u = sd * z`, `z ~ N(0, 1)`) are mandatory for `item`,
    `site_item`, and `run` random effects to avoid Neal's funnel divergences in small studies.
-4. Within-site SD priors (`run_sd`, `rep_sd`, `site_by_item_sd`) are scaled by `within_sd`
-   (after centering by site×item), NOT total `y_sd`, so large lot-to-lot spread does not
-   over-inflate within-site Half-t_4 priors.
+4. Within-site SD priors (`rep_sd`, `site_by_item_sd`, and zero-prior fallback `run_sd`) use
+   margin-anchored, data-independent `HalfStudentT(nu=4)` scales; when historical `(run_sd, df)`
+   is provided (`run_sd > 0`), `run_var` uses the informative `InverseGamma(df/2, df*sd^2/2)`
+   prior consistently across all R >= 1 (exact marginal Student-t shift at crossed R = 1).
 5. ArviZ 1.3+ API: Always pass `ci_prob=... / ci_kind="hdi"` to `az.summary` and `prob=...`
    to `az.hdi` (legacy `hdi_prob=` was removed in ArviZ 1.x).
 """
@@ -129,7 +130,10 @@ def _fit_three_way_pymc_lmm(
     df: pd.DataFrame,
     site_names: list[str],
     prior_bias_sd: float,
-    sd_prior_scale_multiplier: float = 1.5,
+    margin_half_width: float,
+    planned_item_sd: float = 0.0,
+    three_way_mode: str = "vs_reference",
+    sd_prior_scale_multiplier: float = 1.0,
     pooled_residual_variance: bool = False,
     planned_run_priors: dict[int, tuple[float, float]] | None = None,
     n_chains: int = 4,
@@ -149,31 +153,16 @@ def _fit_three_way_pymc_lmm(
     site_masks = [site_idx == s for s in range(3)]
     site_counts = [int(m.sum()) for m in site_masks]
 
+    is_a = (site_idx == 0).astype(float)
     is_b = (site_idx == 1).astype(float)
     is_c = (site_idx == 2).astype(float)
 
     y_mean = float(np.mean(y))
-    scale_floor = 1e-12 * max(abs(y_mean), 1.0)
-    y_sd = max(float(np.std(y, ddof=1)), scale_floor)
-    n_si_cells = int(df.groupby(["site", "item_id"]).ngroups)
-    if df["item_id"].nunique() >= 2:
-        si_centered = y - df.groupby(["site", "item_id"])["_y"].transform("mean").to_numpy(dtype=float)
-        if n > n_si_cells and np.any(np.abs(si_centered) > scale_floor):
-            within_sd = max(float(np.sqrt(np.sum(si_centered ** 2) / float(n - n_si_cells))), scale_floor)
-        else:
-            # Remove BOTH site and item main effects so large site bias never inflates within_sd
-            site_means_row = df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
-            item_means_row = df.groupby("item_id")["_y"].transform("mean").to_numpy(dtype=float)
-            two_way_resid = y - site_means_row - item_means_row + y_mean
-            df_tw = max(n - int(df["site"].nunique()) - int(df["item_id"].nunique()) + 1, 1)
-            within_sd = max(float(np.sqrt(np.sum(two_way_resid ** 2) / float(df_tw))), scale_floor)
-    else:
-        site_centered = y - df.groupby("site")["_y"].transform("mean").to_numpy(dtype=float)
-        df_sc = max(n - int(df["site"].nunique()), 1)
-        within_sd = max(float(np.sqrt(np.sum(site_centered ** 2) / float(df_sc))), scale_floor)
-
-    item_prior_scale = max(sd_prior_scale_multiplier, 1.5) * y_sd
-    within_prior_scale = sd_prior_scale_multiplier * within_sd
+    y_sd = max(float(np.std(y, ddof=1)), 1e-12 * max(abs(y_mean), 1.0))
+    margin_hw = max(float(margin_half_width), 1e-6)
+    within_prior_scale = max(float(sd_prior_scale_multiplier) * margin_hw, 1e-6)
+    item_prior_scale = max(5.0 * margin_hw, 2.0 * float(planned_item_sd), 1e-6)
+    mu_ref_sigma = max(10.0 * item_prior_scale, 10.0 * y_sd, 1e-3)
 
     coords: dict[str, Any] = {"site": site_names, "obs_id": np.arange(n)}
     model_notes: list[str] = []
@@ -209,16 +198,24 @@ def _fit_three_way_pymc_lmm(
     site_tags = ["ref", "rec1", "rec2"]
     run_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
     single_run_prior_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
+    single_run_prec_sites: list[str] = []
+    prior_dominant_prec_warnings: list[str] = []
     for s_i, (s_name, tag) in enumerate(zip(site_names, site_tags)):
         mask = site_masks[s_i]
-        runs_s = df.loc[mask, "run_id"].to_numpy()
+        sub_s = df.loc[mask]
+        runs_s = sub_s["run_id"].to_numpy()
         unique_runs_s = np.unique(runs_s)
+        prior_sd_s, prior_df_s = (
+            planned_run_priors.get(s_i, (0.0, 10.0)) if planned_run_priors else (0.0, 10.0)
+        )
         if len(unique_runs_s) >= 2 and site_counts[s_i] > len(unique_runs_s):
             run_map = {r: idx for idx, r in enumerate(unique_runs_s)}
             run_idx_full = np.zeros(n, dtype=int)
             run_idx_full[mask] = [run_map[r] for r in runs_s]
             coord_name = f"run_{tag}"
             coords[coord_name] = [str(r) for r in unique_runs_s]
+            use_hist_ig = prior_sd_s > 0
+            nu_run = float(max(prior_df_s, 2.0))
             run_info[s_i] = {
                 "tag": tag,
                 "coord": coord_name,
@@ -226,24 +223,42 @@ def _fit_three_way_pymc_lmm(
                 "mask_f": mask.astype(float),
                 "var_name": f"run_sd_{tag}",
                 "display_name": f"run_sd ({s_name})",
+                "use_hist_ig": use_hist_ig,
+                "prior_sd": float(prior_sd_s),
+                "prior_df": nu_run,
             }
+            if use_hist_ig:
+                model_notes.append(
+                    f"{s_name}: placed historical InverseGamma(df={nu_run:.1f}, SD={prior_sd_s:.4g}) prior "
+                    f"on between-run variance, updated by {len(unique_runs_s)} experimental runs."
+                )
+                n_items_s = int(sub_s["item_id"].nunique())
+                n_ir_s = int(sub_s.groupby(["item_id", "run_id"]).ngroups)
+                if n_ir_s == len(unique_runs_s) and len(unique_runs_s) > n_items_s:
+                    exp_run_df = max(len(unique_runs_s) - n_items_s, 1)
+                else:
+                    exp_run_df = max(len(unique_runs_s) - 1, 1)
+                if s_i > 0 and nu_run > float(exp_run_df):
+                    prior_dominant_prec_warnings.append(
+                        f"Prior dominance note ({s_name}): historical between-run prior (df={nu_run:.1f}) "
+                        f"carries more weight than the transfer's experimental run df ({exp_run_df}); "
+                        "the receiving-site precision comparability posterior is substantially influenced by the prior."
+                    )
         elif len(unique_runs_s) == 1:
-            prior_sd_s, prior_df_s = (
-                planned_run_priors.get(s_i, (0.0, 10.0)) if planned_run_priors else (0.0, 10.0)
-            )
             if prior_sd_s > 0:
+                nu_run = float(max(prior_df_s, 2.0))
                 single_run_prior_info[s_i] = {
                     "tag": tag,
                     "mask_f": mask.astype(float),
                     "prior_sd": float(prior_sd_s),
-                    "prior_df": float(max(prior_df_s, 1.0)),
+                    "prior_df": nu_run,
                     "display_name": f"run_sd ({s_name}, prior-only)",
                 }
+                single_run_prec_sites.append(s_name)
                 model_notes.append(
                     f"{s_name} has only 1 distinct run_id: a single run's shift is confounded with site bias "
                     f"(NOT residual noise). Injected the plan's historical Between-Run SD prior "
-                    f"(SD={prior_sd_s:.4g}, df={prior_df_s:.1f}) as a Student-t shift into the posterior; "
-                    "conclusions rely on this historical prior rather than standalone run data."
+                    f"(SD={prior_sd_s:.4g}, df={nu_run:.1f}) as a Student-t shift into the posterior."
                 )
             else:
                 model_notes.append(
@@ -251,44 +266,64 @@ def _fit_three_way_pymc_lmm(
                     "any unmodeled run shift is confounded with fixed site bias."
                 )
 
+    single_run_unidentifiable_precision = len(single_run_prec_sites) > 0
     vc_var_names: list[tuple[str, str]] = []
 
     with pm.Model(coords=coords) as model:
         # Hierarchical LMM mean structure:
         #   y_n = mu_ref + delta_BA*I(B) + delta_CA*I(C) + u_item[i] + w_si[s,i] + v_run[s,j] + eps_n
-        # Fixed effects: weakly informative intercept; contrasts delta_BA, delta_CA ~ N(0, tau_prior^2)
-        # matching Step 1 planning, with indirect contrast delta_CB = delta_CA - delta_BA.
-        mu_ref = pm.Normal("mu_ref", mu=y_mean, sigma=10.0 * y_sd)
-        delta_BA = pm.Normal("delta_BA", mu=0.0, sigma=prior_bias_sd)
-        delta_CA = pm.Normal("delta_CA", mu=0.0, sigma=prior_bias_sd)
-        pm.Deterministic("delta_CB", delta_CA - delta_BA)
+        mu_ref = pm.Normal("mu_ref", mu=y_mean, sigma=mu_ref_sigma)
+        if three_way_mode == "all_pairwise":
+            # Permutation-symmetric zero-sum Helmert contrast prior:
+            # delta_BA, delta_CA, delta_CB all share identical marginal Normal(0, prior_bias_sd^2),
+            # while adding alpha_s directly per site keeps mu_ref orthogonal to the contrasts.
+            sigma_alpha = float(prior_bias_sd) / float(np.sqrt(2.0))
+            z_bias = pm.Normal("z_site_bias", mu=0.0, sigma=sigma_alpha, shape=2)
+            alpha_a = -z_bias[0] / float(np.sqrt(2.0)) - z_bias[1] / float(np.sqrt(6.0))
+            alpha_b = z_bias[0] / float(np.sqrt(2.0)) - z_bias[1] / float(np.sqrt(6.0))
+            alpha_c = float(np.sqrt(2.0 / 3.0)) * z_bias[1]
+            delta_BA = pm.Deterministic("delta_BA", alpha_b - alpha_a)
+            delta_CA = pm.Deterministic("delta_CA", alpha_c - alpha_a)
+            pm.Deterministic("delta_CB", alpha_c - alpha_b)
+            mu_lin = mu_ref + alpha_a * is_a + alpha_b * is_b + alpha_c * is_c
+        else:
+            delta_BA = pm.Normal("delta_BA", mu=0.0, sigma=prior_bias_sd)
+            delta_CA = pm.Normal("delta_CA", mu=0.0, sigma=prior_bias_sd)
+            pm.Deterministic("delta_CB", delta_CA - delta_BA)
+            mu_lin = mu_ref + delta_BA * is_b + delta_CA * is_c
 
-        mu_lin = mu_ref + delta_BA * is_b + delta_CA * is_c
-
-        # Across-item random effect — non-centered: u_item = sigma_item * z_item, z ~ N(0, I),
-        # sigma_item ~ Half-StudentT(nu=4, sigma=A_item) (Gelman, 2006; Papaspiliopoulos et al., 2007).
+        # Across-item random effect — non-centered, margin- & plan-anchored prior
         if has_item_re:
             item_sd = pm.HalfStudentT("item_sd", nu=4, sigma=item_prior_scale)
             z_item = pm.Normal("z_item", mu=0.0, sigma=1.0, dims="item")
             mu_lin = mu_lin + (item_sd * z_item)[item_codes]
             vc_var_names.append(("item_sd", "item_sd"))
 
-        # Site x Item interaction random effect — non-centered, scaled by within-site SD
+        # Site x Item interaction random effect — non-centered, margin-anchored prior
         if has_si_re:
             si_sd = pm.HalfStudentT("site_by_item_sd", nu=4, sigma=within_prior_scale)
             z_si = pm.Normal("z_si", mu=0.0, sigma=1.0, dims="site_item")
             mu_lin = mu_lin + (si_sd * z_si)[si_codes]
             vc_var_names.append(("site_by_item_sd", "site_by_item_sd"))
 
-        # Between-run random effects per site — non-centered, masked to each site's rows.
-        # For single-run sites with historical run_sd > 0 (Option a), inject the exact analytical
-        # marginal shift StudentT(nu=df_run, mu=0, sigma=run_sd) of N(0, sigma^2) + Inv-Chi2(df, s0^2).
+        # Between-run random effects per site:
+        # - For R >= 2 (or nested R=1, I>=2) with planned run_sd > 0: informative historical InverseGamma prior
+        # - For R >= 2 with planned run_sd == 0: weakly informative margin-anchored HalfStudentT(4)
+        # - For crossed R = 1 with planned run_sd > 0: exact analytical marginal StudentT shift
         run_sd_vars: dict[int, Any] = {}
         for s_i in range(3):
             r_meta = run_info[s_i]
             sr_meta = single_run_prior_info[s_i]
             if r_meta is not None:
-                r_sd = pm.HalfStudentT(r_meta["var_name"], nu=4, sigma=within_prior_scale)
+                if r_meta["use_hist_ig"]:
+                    r_var = pm.InverseGamma(
+                        f"run_var_{r_meta['tag']}",
+                        alpha=0.5 * r_meta["prior_df"],
+                        beta=0.5 * r_meta["prior_df"] * (r_meta["prior_sd"] ** 2),
+                    )
+                    r_sd = pm.Deterministic(r_meta["var_name"], pm.math.sqrt(r_var))
+                else:
+                    r_sd = pm.HalfStudentT(r_meta["var_name"], nu=4, sigma=within_prior_scale)
                 z_run = pm.Normal(f"z_{r_meta['var_name']}", mu=0.0, sigma=1.0, dims=r_meta["coord"])
                 mu_lin = mu_lin + r_meta["mask_f"] * (r_sd * z_run)[r_meta["idx"]]
                 run_sd_vars[s_i] = r_sd
@@ -301,22 +336,10 @@ def _fit_three_way_pymc_lmm(
                     sigma=sr_meta["prior_sd"],
                 )
                 mu_lin = mu_lin + sr_meta["mask_f"] * v_single
-                # Independent prior draw for IP precision reporting when R=1
-                run_var_prior = pm.InverseGamma(
-                    f"run_var_prior_{sr_meta['tag']}",
-                    alpha=0.5 * sr_meta["prior_df"],
-                    beta=0.5 * sr_meta["prior_df"] * (sr_meta["prior_sd"] ** 2),
-                )
-                r_sd_prior = pm.Deterministic(
-                    f"run_sd_prior_{sr_meta['tag']}",
-                    pm.math.sqrt(run_var_prior),
-                )
-                run_sd_vars[s_i] = r_sd_prior
-                vc_var_names.append((f"run_sd_prior_{sr_meta['tag']}", sr_meta["display_name"]))
 
         pm.Deterministic("mu_fitted", mu_lin, dims="obs_id")
 
-        # Residual SD: pooled (homoscedastic) OR per-site (heteroscedastic), Half-StudentT(nu=4)
+        # Residual SD: pooled (homoscedastic) OR per-site (heteroscedastic), margin-anchored Half-StudentT(nu=4)
         if pooled_residual_variance:
             rep_sd_scalar = pm.HalfStudentT("rep_sd_pooled", nu=4, sigma=within_prior_scale)
             obs_sigma = rep_sd_scalar
@@ -327,31 +350,37 @@ def _fit_three_way_pymc_lmm(
             obs_sigma = rep_sd_vec[site_idx]
             rep_sd_by_site = [rep_sd_vec[0], rep_sd_vec[1], rep_sd_vec[2]]
 
-        # Site intermediate precision: sigma_IP,s = sqrt(sigma_run,s^2 + sigma_rep,s^2)
-        # Precision ratios sd_ratio_BA = sigma_IP,B / sigma_IP,A and sd_ratio_CA = sigma_IP,C / sigma_IP,A
+        # Likelihood: Normal OR robust Student-t (nu_obs > 2 for finite variance E[eps^2] = sigma^2 * nu/(nu-2))
+        if robust_likelihood:
+            nu_raw = pm.Exponential("nu_obs_minus_2", lam=1.0 / 28.0)
+            nu_obs = pm.Deterministic("nu_obs", nu_raw + 2.0)
+            pm.StudentT("y_obs", nu=nu_obs, mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
+            model_notes.append(
+                "Used robust Student-t likelihood (nu_obs > 2); intermediate precision uses Student-t SD sqrt(nu/(nu-2)) * sigma."
+            )
+        else:
+            nu_obs = None
+            pm.Normal("y_obs", mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
+
+        # Site intermediate precision: sigma_IP,s = sqrt(sigma_run,s^2 + Var(eps_s))
         ip_sd_vars = []
         for s_i, (s_name, tag) in enumerate(zip(site_names, site_tags)):
+            rep_var_eff = (
+                (rep_sd_by_site[s_i] ** 2) * (nu_obs / (nu_obs - 2.0))
+                if (robust_likelihood and nu_obs is not None)
+                else (rep_sd_by_site[s_i] ** 2)
+            )
             if s_i in run_sd_vars:
                 ip_s = pm.Deterministic(
                     f"ip_sd_{tag}",
-                    pm.math.sqrt(run_sd_vars[s_i] ** 2 + rep_sd_by_site[s_i] ** 2),
+                    pm.math.sqrt(run_sd_vars[s_i] ** 2 + rep_var_eff),
                 )
             else:
-                ip_s = pm.Deterministic(f"ip_sd_{tag}", rep_sd_by_site[s_i])
+                ip_s = pm.Deterministic(f"ip_sd_{tag}", pm.math.sqrt(rep_var_eff))
             ip_sd_vars.append(ip_s)
 
         pm.Deterministic("sd_ratio_BA", ip_sd_vars[1] / ip_sd_vars[0])
         pm.Deterministic("sd_ratio_CA", ip_sd_vars[2] / ip_sd_vars[0])
-
-        # Likelihood: Normal OR robust Student-t with Kruschke (2013) shifted-Exponential prior
-        # (nu - 1) ~ Exp(1/29) => E[nu] = 30 (near-Normal when clean, heavy tails when outliers exist).
-        if robust_likelihood:
-            nu_raw = pm.Exponential("nu_obs_minus_1", lam=1.0 / 29.0)
-            nu_obs = pm.Deterministic("nu_obs", nu_raw + 1.0)
-            pm.StudentT("y_obs", nu=nu_obs, mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
-            model_notes.append("Used robust Student-t likelihood (outlier-resistant).")
-        else:
-            pm.Normal("y_obs", mu=mu_lin, sigma=obs_sigma, observed=y, dims="obs_id")
 
         idata = pm.sample(
             draws=n_draws,
@@ -398,6 +427,9 @@ def _fit_three_way_pymc_lmm(
         "ppc_warnings": ppc_warnings,
         "model_notes": model_notes,
         "robust_likelihood": robust_likelihood,
+        "single_run_unidentifiable_precision": single_run_unidentifiable_precision,
+        "single_run_prec_sites": single_run_prec_sites,
+        "prior_dominant_prec_warnings": prior_dominant_prec_warnings,
     }
 
 
@@ -415,7 +447,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         hdi_prob: float = 0.95,
         robust_likelihood: bool = False,
         pooled_residual_variance: bool = False,
-        sd_prior_scale_multiplier: float = 1.5,
+        sd_prior_scale_multiplier: float = 1.0,
         bias_prior_scale_multiplier: float = 1.0,
         run_ppc: bool = True,
     ) -> None:
@@ -476,10 +508,14 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             idx: (plan.sites[sname].run_sd.sd, plan.sites[sname].run_sd.df)
             for idx, sname in enumerate(site_names)
         }
+        margin_hw = 0.5 * (c.upper_margin - c.lower_margin)
         fit = _fit_three_way_pymc_lmm(
             df=df,
             site_names=site_names,
             prior_bias_sd=eff_bias_prior,
+            margin_half_width=margin_hw,
+            planned_item_sd=plan.shared_uncertainty.item_sd.sd,
+            three_way_mode=c.three_way_mode,
             sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
             pooled_residual_variance=self.pooled_residual_variance,
             planned_run_priors=planned_run_priors,
@@ -493,6 +529,18 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         )
         warnings.extend(fit["model_notes"])
         warnings.extend(fit["ppc_warnings"])
+        single_run_prec_block = bool(
+            c.include_precision_check and fit.get("single_run_unidentifiable_precision", False)
+        )
+        if single_run_prec_block:
+            blocked_sites = ", ".join(fit.get("single_run_prec_sites", []))
+            warnings.append(
+                f"Precision comparability check FAILED (unidentifiable): {blocked_sites} has only 1 experimental run "
+                "with planned Between-Run SD > 0. Mean equivalence borrowed the historical run prior, "
+                "but certifying intermediate precision comparability requires >= 2 experimental runs per site."
+            )
+        elif c.include_precision_check and fit.get("prior_dominant_prec_warnings"):
+            warnings.extend(fit["prior_dominant_prec_warnings"])
         if self.pooled_residual_variance and c.include_precision_check:
             warnings.append(
                 "Note: Pooled residual SD constrains within-run repeatability to be equal across sites; "
@@ -561,11 +609,17 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             prec_prob: float | None = None
             passed_prec: bool | None = None
             if c.include_precision_check and ratio_var is not None:
-                ratio_draws = np.asarray(idata.posterior[ratio_var].values, dtype=float).reshape(-1)
-                sd_ratio_est = float(np.median(ratio_draws))
-                sd_ratio_ub = float(np.quantile(ratio_draws, 1.0 - c.precision_alpha))
-                prec_prob = float(np.mean(ratio_draws < c.max_sd_ratio))
-                passed_prec = bool(prec_prob >= prec_threshold)
+                if single_run_prec_block:
+                    sd_ratio_est = float("nan")
+                    sd_ratio_ub = float("nan")
+                    prec_prob = 0.0
+                    passed_prec = False
+                else:
+                    ratio_draws = np.asarray(idata.posterior[ratio_var].values, dtype=float).reshape(-1)
+                    sd_ratio_est = float(np.median(ratio_draws))
+                    sd_ratio_ub = float(np.quantile(ratio_draws, 1.0 - c.precision_alpha))
+                    prec_prob = float(np.mean(ratio_draws < c.max_sd_ratio))
+                    passed_prec = bool(prec_prob >= prec_threshold)
 
             comparisons.append(
                 ComparisonOutcome(
@@ -639,7 +693,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
 
         # Official ArviZ summary table
         summary_vars = list(contrast_var_names) + [v for v, _ in fit["vc_var_names"]] + [rep_summary_var]
-        if c.include_precision_check:
+        if c.include_precision_check and not single_run_prec_block:
             summary_vars.extend(["sd_ratio_BA", "sd_ratio_CA"])
         if self.robust_likelihood:
             summary_vars.append("nu_obs")
@@ -713,8 +767,8 @@ def run_prior_sensitivity_analysis(
     base_sd_mult = base_evaluator.sd_prior_scale_multiplier
     regimes = [
         ("Baseline (Planned Prior)", 1.0, base_sd_mult),
-        ("Wider / Skeptical for Equivalence (2.5× τ, ~1.7× SD scale)", 2.5, max(base_sd_mult * 1.67, 2.5)),
-        ("Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.7× SD scale)", 0.5, max(base_sd_mult * 0.7, 0.8)),
+        ("Wider / Skeptical for Equivalence (2.5× τ, 2.0× SD scale)", 2.5, max(base_sd_mult * 2.0, 2.0)),
+        ("Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.5× SD scale)", 0.5, max(base_sd_mult * 0.5, 0.5)),
     ]
     rows: list[dict[str, Any]] = []
     # Use streamlined draws for fast interactive sensitivity check while keeping solid convergence

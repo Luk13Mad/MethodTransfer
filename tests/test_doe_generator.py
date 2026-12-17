@@ -41,7 +41,6 @@ def _build_sample_plan(transfer_type: str = "three_way", run_structure: str = "c
         transfer_type=transfer_type,  # type: ignore[arg-type]
         lower_margin=-2.0,
         upper_margin=2.0,
-        use_assurance_power=False,
         n_mc_sims=500,
     )
     design = DesignSpec(

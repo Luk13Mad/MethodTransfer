@@ -61,8 +61,8 @@ This is the single most common method transfer situation: the sending lab has mo
 **Why not just leave the inflation factor at `1.00×`?**  
 Receiving labs typically experience slightly higher initial variability due to new operators, unfamiliar instruments, fresh column lots, or environmental differences. Planning at `1.00×` leaves zero buffer if Site B is even modestly noisier than Site A—and if you also enable the **Precision Comparability Check**, planning at `1.15×–1.20×` gives you a realistic view of whether your run count can actually pass the SD-ratio limit.
 
-**What to check in Tab 2:**
-- Keep **Propagate Historical df Uncertainty (Assurance Power)** turned **ON**. If Site A's uploaded file only had 3–4 historical runs (`df = 2–3`), Assurance Power will honestly reflect the risk that Site A's true between-run SD is larger than that small sample suggested.
+**What to check next:**
+- If using **3-Way Bayesian LMM** with `Copy from Site A`, keep the receiving site's historical **Between-Run Prior df** modest (e.g., `df = 3–5`) unless you genuinely have independent receiving-site run history, so Site A's precision history doesn't overpower receiving-site data.
 - Check the **Operating Characteristic Curve (Power vs. True Bias)**: verify that your design still retains reasonable power (e.g., $\\ge 75\\%$) even if the receiving site has a small realistic offset such as **20%–30% of $\\Delta$**, rather than only working at an idealized zero bias.
             """
         )
@@ -90,20 +90,19 @@ Start with **`50%` Between-Run Share** (a balanced split between run and repeata
         )
 
     with st.expander(
-        "🧭 Guide 4: \"I only have rough expert estimates — what should I enter for Degrees of Freedom (df)?\"",
+        "🧭 Guide 4: \"How is Degrees of Freedom (df) in Tab 1 used in 2-Way vs. 3-Way?\"",
         expanded=False,
     ):
         st.markdown(
             """
-The `df` fields in **Tab 1** do **not** represent how many samples you plan to run in the transfer—they represent **how much historical evidence backs your prior SD guess**. When **Assurance Power** is enabled in Tab 2, the app draws plausible true variances from a Scaled-Inverse-$\\chi^2(\\text{df}, s^2)$ distribution around your entered SD.
+The `df` fields in **Tab 1** do **not** represent how many samples you plan to run in the transfer—they record how much historical evidence backs each estimate.
 
-**How to choose `df` under incomplete knowledge:**
-- **Pure expert guess / no data ("probably around 1.5% CV"):** Use **`df = 5` to `8`**. This tells the planner your SD is uncertain (roughly $\\pm 40\\%$–$60\\%$ uncertainty), so Assurance Power automatically adds a safety margin to your DoE.
-- **Tiny feasibility / pilot study (e.g., 3 runs or 4 lots):** Use the actual grouping df, **`n - 1`** (e.g., `df = 2` or `3`). Expect Assurance Power to be noticeably lower than Conditional Power—that gap is a real warning that your pilot SD could easily be an underestimate.
-- **Established QC method with long control-chart history:** Use **`df = 30` to `100+`**. At high `df`, Assurance Power and Conditional Power virtually coincide.
-
-**What happens if you ignore `df` (or turn Assurance Power OFF)?**  
-You only see **Conditional Power**—the probability of passing *if the true unknown SDs happen to equal your exact point guesses*. When historical `df` is small (say `df = 4`), there is a substantial chance the true SD is 1.3–1.5× higher than your estimate; ignoring that uncertainty is one of the most common reasons real method transfers fail despite looking "85% powered" on paper.
+**How `df` is used in each transfer mode:**
+- **Two-Way Frequentist TOST:** Evaluates planning power directly at your entered planning SDs (historical `df` is not injected as a Bayesian prior in standalone frequentist TOST).
+- **Three-Way Bayesian LMM:** Whenever `Between-Run SD > 0`, `Between-Run df` defines the strength of the informative historical $\\text{InverseGamma}(\\text{df}/2,\\, \\text{df}\\cdot s^2/2)$ prior on between-run variance $\\sigma_{\\text{run}, s}^2$ across **all** $R \\ge 1$.
+  - **Tiny feasibility / pilot study (e.g., 3–4 runs):** Use **`df = n_runs - 1`** (`2` or `3`).
+  - **Copied from Site A with no receiving-site history:** Use a modest prior weight such as **`df = 3` to `5`** so the receiving-site transfer runs can still update the posterior.
+  - **Established QC method with long control-chart history:** Use higher `df` (`15`–`30+`) only when that historical variance truly applies to the same site and instrumentation.
             """
         )
 
@@ -194,9 +193,8 @@ Mean equivalence alone does *not* guarantee the receiving lab is as precise as t
             "and acceptance is defined as a ratio or percentage (e.g., 95%–105% GMR).",
         ),
         (
-            "What is the difference between Conditional Power, Assurance Power, and Joint Power?",
-            "- **Conditional Power:** Mean equivalence power assuming the true SDs equal your exact entered point estimates.\n"
-            "- **Assurance Power:** Mean equivalence power averaged over the uncertainty in your historical SDs given their degrees of freedom (`df`).\n"
+            "What is the difference between Mean Power and Joint Power?",
+            "- **Mean Power (`conditional_power`):** Mean equivalence power evaluated at your entered planning SDs (accounting for exact trial-to-trial estimation uncertainty / Bayesian posterior integration).\n"
             "- **Joint Power:** Overall probability that *every* active criterion passes simultaneously—including all pairwise contrasts (in 3-way) AND the precision SD-ratio check (if enabled). Use **Joint Power** to size your study.",
         ),
         (
@@ -215,9 +213,9 @@ Mean equivalence alone does *not* guarantee the receiving lab is as precise as t
             "Tab 4 automatically excludes blank/`NaN` rows in `observed_value`, logs a transparent warning with the count excluded, and fits the exact mixed model on all valid measurements.",
         ),
         (
-            "Why did the planner use a fast Monte Carlo approximation for 3-Way power, while Tab 4 uses full PyMC NUTS?",
+            "Why does Tab 2 use fast vectorized integration / SNIS for 3-Way power while Tab 4 uses full PyMC NUTS?",
             "During planning (Tab 2), moving a slider or running a DoE grid search evaluates tens of thousands of simulated trials—running full PyMC NUTS inside a grid search would take hours. "
-            "The vectorized hierarchical Monte Carlo engine preserves the exact correlation structure, prior shrinkage, and Student-$t$ posterior tails in milliseconds for planning; once your actual data arrive in Tab 4, **PyMC NUTS + ArviZ** performs the exact, full-Bayesian posterior inference.",
+            "Tab 2 uses vectorized sufficient-statistic Bayesian Self-Normalized Importance Sampling (SNIS) over the exact same `InverseGamma` and margin-anchored $\\text{Half-}t_4$ priors as Tab 4, matching PyMC NUTS pass rates in milliseconds; once your actual data arrive in Tab 4, **PyMC NUTS + ArviZ** performs the full MCMC posterior inference.",
         ),
         (
             "Does this tool only apply to pharma/biotech, or also to industrial manufacturing (automotive, tech, defense)?",
