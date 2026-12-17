@@ -560,3 +560,91 @@ def test_nested_r1_boundary_type_i_and_three_way_hard_guards_and_snis_ess():
     )
     r_asym = analyze_power(_make_sites(3, run_sd=0.2, rep_sd=0.2), sh0, c_asym, DesignSpec(4, 4, 2))
     assert r_asym.boundary_false_equiv_rate is not None and r_asym.boundary_false_equiv_rate < 0.08
+
+
+def test_three_way_snis_small_df_no_tail_truncation():
+    """Small-df designs (I=1,R=2,K=1 and I=2,R=2,K=1) must preserve healthy ESS and not beat larger designs via tail truncation."""
+    from src.data_ingestion import cv_to_log_sd, pct_margin_to_log_bounds
+    from src.power_analysis import _simulate_three_way_bayesian_lmm_trials
+
+    ip_log = cv_to_log_sd(0.02)
+    run_log = ip_log * math.sqrt(0.5)
+    rep_log = ip_log * math.sqrt(0.5)
+    sites_nb = [
+        SiteUncertainty("Ulm 1", 100.0, VarianceComponent(run_log), VarianceComponent(rep_log)),
+        SiteUncertainty("Ulm 2", 100.0, VarianceComponent(run_log * 1.15), VarianceComponent(rep_log * 1.15)),
+        SiteUncertainty("FN", 100.0, VarianceComponent(run_log * 1.15), VarianceComponent(rep_log * 1.15)),
+    ]
+    sh_nb = SharedUncertainty(VarianceComponent(cv_to_log_sd(0.05)), VarianceComponent(0.0))
+    lo, hi = pct_margin_to_log_bounds(-20.0, 20.0, use_reciprocal_upper=True)
+    crit_nb = EquivalenceCriteria(
+        transfer_type="three_way",
+        scale="relative_log",
+        lower_margin=lo,
+        upper_margin=hi,
+        expected_bias_b=math.log(1.005),
+        expected_bias_c=math.log(1.005),
+        three_way_mode="vs_reference",
+        n_mc_sims=800,
+        random_seed=42,
+    )
+
+    pwr_121, _, _, _, ess_121 = _simulate_three_way_bayesian_lmm_trials(
+        sites_nb, sh_nb, crit_nb, DesignSpec(1, 2, 1, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42
+    )
+    pwr_221, _, _, _, ess_221 = _simulate_three_way_bayesian_lmm_trials(
+        sites_nb, sh_nb, crit_nb, DesignSpec(2, 2, 1, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42
+    )
+    pwr_323, _, _, _, ess_323 = _simulate_three_way_bayesian_lmm_trials(
+        sites_nb, sh_nb, crit_nb, DesignSpec(3, 2, 3, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42
+    )
+    assert ess_121 >= 150.0
+    assert ess_221 >= 50.0
+    assert ess_323 >= 50.0
+    # Exact Bayesian power for I=1,R=2,K=1 at ±20% is ~0.05 (never the old truncated 0.77!)
+    assert pwr_121 < 0.15
+    assert pwr_221 <= pwr_323 + 0.05
+
+
+def test_three_way_precision_corner_cases():
+    """Verify 3-way R=1,K=1 with si_sd>0 block, crossed R=1 opt-in prior block, and single_obs_per_run note suppression."""
+    sh0 = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(0.0, 20.0))
+    sh_si = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(1.0, 20.0))
+
+    # 1. R=1, K=1, I=6 with run_sd=0 and si_sd=1.0 must block precision check (ratio biased toward 1.0 otherwise)
+    s_si = _make_sites(3, run_sd=0.0, rep_sd=0.5)
+    c_prec = EquivalenceCriteria(
+        transfer_type="three_way",
+        lower_margin=-3.0,
+        upper_margin=3.0,
+        include_precision_check=True,
+        max_sd_ratio=1.5,
+        n_mc_sims=600,
+    )
+    r_si = analyze_power(s_si, sh_si, c_prec, DesignSpec(6, 1, 1, "crossed"))
+    assert r_si.precision_power == 0.0
+    assert any("R=1, K=1" in n for n in r_si.notes)
+
+    # 2. Crossed R=1 with run_sd=0.0 + opted-in prior_run_sd=0.4 must also block precision in both notes and simulation
+    s_opt_zero = {
+        "Site A": SiteUncertainty(
+            "Site A", 100.0, VarianceComponent(0.0, 10.0), VarianceComponent(0.3, 20.0),
+            use_informative_run_prior=True, prior_run_sd=0.4, prior_run_df=10.0,
+        ),
+        "Site B": SiteUncertainty("Site B", 100.0, VarianceComponent(0.0, 10.0), VarianceComponent(0.3, 20.0)),
+        "Site C": SiteUncertainty("Site C", 100.0, VarianceComponent(0.0, 10.0), VarianceComponent(0.3, 20.0)),
+    }
+    r_opt0 = analyze_power(s_opt_zero, sh0, c_prec, DesignSpec(3, 1, 3, "crossed"))
+    assert r_opt0.precision_power == 0.0
+
+    # 3. single_obs_per_run (I=1, R=2, K=1) with opted-in Site B prior must NOT emit a spurious blocked warning
+    s_i1_r2 = {
+        "Site A": SiteUncertainty("Site A", 100.0, VarianceComponent(0.3, 10.0), VarianceComponent(0.3, 20.0)),
+        "Site B": SiteUncertainty(
+            "Site B", 100.0, VarianceComponent(0.3, 10.0), VarianceComponent(0.3, 20.0),
+            use_informative_run_prior=True, prior_run_sd=0.3, prior_run_df=30.0,
+        ),
+        "Site C": SiteUncertainty("Site C", 100.0, VarianceComponent(0.3, 10.0), VarianceComponent(0.3, 20.0)),
+    }
+    r_i1_r2 = analyze_power(s_i1_r2, sh0, c_prec, DesignSpec(1, 2, 1, "crossed"))
+    assert not any("Precision comparability blocked" in n for n in r_i1_r2.notes)

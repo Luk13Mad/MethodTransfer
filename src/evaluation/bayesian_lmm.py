@@ -207,6 +207,12 @@ def _fit_three_way_pymc_lmm(
             or any(v > 0.0 for v in planned_run_sds.values())
         )
     )
+    single_obs_si_unid_prec = bool(
+        (not has_si_re)
+        and (not runs_collinear_with_si)
+        and len(shared_items) >= 2
+        and planned_si_sd > 0.0
+    )
 
     site_tags = ["ref", "rec1", "rec2"]
     run_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
@@ -330,9 +336,9 @@ def _fit_three_way_pymc_lmm(
             vc_var_names.append(("site_by_item_sd", "site_by_item_sd"))
 
         # Between-run random effects per site:
-        # - For R >= 2 (or nested R=1, I>=2) with planned run_sd > 0: informative historical InverseGamma prior
-        # - For R >= 2 with planned run_sd == 0: weakly informative margin-anchored HalfStudentT(4)
-        # - For crossed R = 1 with planned run_sd > 0: exact analytical marginal StudentT shift
+        # - For R >= 2 (or nested R=1, I>=2) with opted-in historical prior: InverseGamma prior
+        # - Otherwise (default): weakly informative margin-anchored HalfStudentT(4)
+        # - For crossed R = 1 with opted-in prior: exact analytical marginal StudentT shift
         run_sd_vars: dict[int, Any] = {}
         for s_i in range(3):
             r_meta = run_info[s_i]
@@ -453,6 +459,7 @@ def _fit_three_way_pymc_lmm(
         "single_run_unidentifiable_precision": single_run_unidentifiable_precision,
         "single_run_prec_sites": single_run_prec_sites,
         "nested_r1_unid_prec": nested_r1_unid_prec,
+        "single_obs_si_unid_prec": single_obs_si_unid_prec,
         "prior_dominant_prec_sites": prior_dominant_prec_sites,
         "prior_dominant_prec_warnings": prior_dominant_prec_warnings,
     }
@@ -637,10 +644,18 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         nested_r1_prec_block = bool(
             c.include_precision_check and fit.get("nested_r1_unid_prec", False)
         )
+        single_obs_si_prec_block = bool(
+            c.include_precision_check and fit.get("single_obs_si_unid_prec", False)
+        )
         prior_dom_prec_block = bool(
             c.include_precision_check and bool(fit.get("prior_dominant_prec_sites"))
         )
-        precision_blocked = single_run_prec_block or nested_r1_prec_block or prior_dom_prec_block
+        precision_blocked = (
+            single_run_prec_block
+            or nested_r1_prec_block
+            or single_obs_si_prec_block
+            or prior_dom_prec_block
+        )
         if single_run_prec_block:
             blocked_sites = ", ".join(fit.get("single_run_prec_sites", []))
             warnings.append(
@@ -652,6 +667,12 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             warnings.append(
                 "Precision comparability check FAILED (unidentifiable): nested R=1 assigns 1 unique run per (site, item) cell, "
                 "confounding per-site run variance with site×item variance. Increase n_runs >= 2."
+            )
+        if single_obs_si_prec_block:
+            warnings.append(
+                "Precision comparability check FAILED (unidentifiable): 1 observation per (site, item) cell "
+                "with planned Site×Item SD > 0 confounds site×item variance into every site's residual variance, "
+                "biasing the SD ratio toward 1.0. Increase n_runs or n_reps >= 2."
             )
         if prior_dom_prec_block:
             warnings.extend(fit["prior_dominant_prec_warnings"])

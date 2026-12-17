@@ -543,3 +543,18 @@ def test_new_evaluation_statistical_guards_and_unbalanced_mls():
     df_k1 = simulate_completed_experiment(plan_k1, seed=16)
     res_k1 = ev_3.evaluate(plan_k1, df_k1)
     assert res_k1.passed_precision_all is not None
+
+
+def test_three_way_r1_k1_with_si_sd_blocks_precision():
+    """Verify 3-way R=1, K=1 with run_sd=0 and planned site_by_item_sd>0 blocks precision comparability."""
+    plan = _make_plan("three_way", scale="absolute", include_precision=True)
+    for su in plan.sites.values():
+        su.run_sd = VarianceComponent(sd=0.0, df=20.0)
+        su.rep_sd = VarianceComponent(sd=0.25, df=20.0)
+    plan.shared_uncertainty = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(0.5, 20.0))
+    plan.design = DesignSpec(n_items=4, n_runs=1, n_reps=1, run_structure="crossed")
+    df_sim = simulate_completed_experiment(plan, seed=21)
+    ev_fast = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=150, n_draws=150, run_ppc=False)
+    res = ev_fast.evaluate(plan, df_sim)
+    assert res.passed_precision_all is False
+    assert any("1 observation per (site, item)" in w for w in res.warnings)
