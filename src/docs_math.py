@@ -33,9 +33,11 @@ where the random effects are mutually independent:
 
 $$\sigma_{\text{IP}, s} = \sqrt{\sigma_{\text{run}, s}^2 + \sigma_{\text{rep}, s}^2}$$
 
-with Welch–Satterthwaite effective degrees of freedom (Satterthwaite, 1946):
+For independent manual estimates, effective degrees of freedom follow Welch–Satterthwaite (Satterthwaite, 1946):
 
 $$\nu_{\text{IP}, s} = \frac{\left(\sigma_{\text{run}, s}^2 + \sigma_{\text{rep}, s}^2\right)^2}{\frac{\sigma_{\text{run}, s}^4}{\nu_{\text{run}, s}} + \frac{\sigma_{\text{rep}, s}^4}{\nu_{\text{rep}, s}}}$$
+
+When estimated jointly from a single dataset via ANOVA or REML, $\hat{\sigma}_{\text{run}, s}^2$ and $\hat{\sigma}_{\text{rep}, s}^2$ are negatively correlated; effective $\nu_{\text{IP}, s}$ is therefore computed directly from independent orthogonal Mean Squares $\frac{1}{k}MS_{\text{run}} + (1 - \frac{1}{k})MS_{\text{rep}}$ or from the REML Fisher information matrix.
 
 #### 2. Absolute vs. Relative (Log) Scale
 - **Absolute scale:** Analysis is performed directly in native units with equivalence margins $[L, U]$ (Chatfield & Borman, 2009).
@@ -46,11 +48,11 @@ $$\sigma_{\ln} = \sqrt{\ln\!\left(1 + \text{CV}^2\right)}, \qquad \text{CV} = \s
 A mean difference $\delta = \mu_B^* - \mu_A^*$ on the log scale corresponds to a **Geometric Mean Ratio (GMR)** of $\exp(\delta)$, or relative percent shift $100 \times (\exp(\delta) - 1)\%$.
 
 #### 3. Estimation from Uploaded Data & df-Weighted Pooling
-- **ANOVA Method of Moments (unbalanced-safe; Searle, Casella & McCulloch, 1992):** For $g$ groups with sizes $n_1, \dots, n_g$ and total $N = \sum n_j$:
-
-$$k_0 = \frac{1}{g - 1}\left(N - \frac{\sum_{j=1}^g n_j^2}{N}\right), \qquad \hat{\sigma}_{\text{between}}^2 = \max\!\left(0,\; \frac{\text{MS}_{\text{between}} - \text{MS}_{\text{within}}}{k_0}\right)$$
-
-with Satterthwaite degrees of freedom $\nu_{\text{between}} = \frac{(\text{MS}_b - \text{MS}_w)^2}{\text{MS}_b^2/\nu_b + \text{MS}_w^2/\nu_w}$ (Satterthwaite, 1946).
+- **Multi-Factor Unbalanced-Safe ANOVA (Searle, Casella & McCulloch, 1992):**
+  - *Crossed `item × run` data:* Estimated via **Henderson Method III** (orthogonal fitting-constants sums of squares $R(\text{run} \mid \text{item})$, $R(\text{item} \mid \text{run})$, and residual $df_e = N - \text{rank}([Z_I, Z_R])$), cleanly separating run, item, and repeatability variance even at $K = 1$ replicate per cell.
+  - *Nested `run(item)` data:* Estimated via exact two-stage unbalanced nested ANOVA ($df_{\text{item}} = I - 1$, $df_{\text{run}} = C - I$, $df_{\text{rep}} = N - C$) with exact expected mean square coefficients $(k_1, k_2, k_3)$.
+  - *Multi-site shared items:* Site × Item interaction subtracts exact per-cell harmonic error ($\overline{\sigma_{\text{rep}}^2}/n_h$ for crossed runs; $\overline{\sigma_{\text{run}}^2}/R_h + \overline{\sigma_{\text{rep}}^2}/n_h$ for nested runs), and across-item variance uses $(MS_{\text{item, multi}} - MS_{\text{int}})/S$ so $\sigma_{\text{site}\times\text{item}}^2$ is never double-counted.
+  - *Satterthwaite degrees of freedom:* Applied strictly to orthogonal/independent linear combinations of mean squares $\sum_k c_k MS_k$ (Satterthwaite, 1946).
 
 - **Mixing / Pooling Data + Manual Inputs (Burdick & Graybill, 1992):** Multiple independent variance estimates $(s_m, \nu_m)$ are combined via df-weighted sums of squares:
 
@@ -94,27 +96,29 @@ Special cases for comparing Site $B$ vs. Site $A$:
 - **Partially Paired ($I_A \neq I_B$):** The $2\times 2$ (or $3\times 3$) GLS Fisher information matrix combines exact within-item precision from the shared lots with inverse-variance-weighted information from extra lots.
 
 #### 2. Two-Way TOST Exact Power (Owen's Q Quadrature)
-TOST (Schuirmann, 1987) declares equivalence at one-sided level $\alpha$ iff both $(\hat{\delta} - L)/\widehat{\text{SE}} > t_{1-\alpha,\nu}$ and $(U - \hat{\delta})/\widehat{\text{SE}} > t_{1-\alpha,\nu}$. Writing $W = \widehat{\text{SE}}/\text{SE} = \sqrt{\chi^2_\nu / \nu}$, exact TOST power follows the bivariate noncentral $t$ / Owen's $Q$ formulation (Owen, 1965; Phillips, 1990), evaluated here via 64-point Gauss–Legendre quadrature:
+TOST (Schuirmann, 1987) declares equivalence at one-sided level $\alpha$ iff both $(\hat{\delta} - L)/\widehat{\text{SE}} > t_{1-\alpha,\nu}$ and $(U - \hat{\delta})/\widehat{\text{SE}} > t_{1-\alpha,\nu}$. Writing $W = \widehat{\text{SE}}/\text{SE} = \sqrt{\chi^2_\nu / \nu}$, exact TOST power follows the bivariate noncentral $t$ / Owen's $Q$ formulation (Owen, 1965; Phillips, 1990), evaluated here via 64-point Gauss–Legendre quadrature directly in $w$-space (eliminating the $x^{-1/2}$ singularity at $\nu < 2$):
 
-$$\text{Power}_{\text{TOST}}(\delta) = \int_0^{W_{\max}} \left[\Phi\!\left(\frac{U - \delta}{\text{SE}} - t_{1-\alpha, \nu}\, w\right) - \Phi\!\left(\frac{L - \delta}{\text{SE}} - t_{1-\alpha, \nu}\, w\right)\right] f_W(w)\, dw$$
+$$\text{Power}_{\text{TOST}}(\delta) = \int_0^{W_{\max}} \left[\Phi\!\left(\frac{U - \delta}{\text{SE}} - t_{1-\alpha, \nu}\, w\right) - \Phi\!\left(\frac{L - \delta}{\text{SE}} + t_{1-\alpha, \nu}\, w\right)\right] f_W(w)\, dw$$
 
-where $W_{\max} = \frac{U - L}{2\, t_{1-\alpha, \nu}\, \text{SE}}$. Exact quadrature avoids the anti-conservative bias of normal approximations at small method-transfer degrees of freedom.
+where $W_{\max} = \frac{U - L}{2\, t_{1-\alpha, \nu}\, \text{SE}}$ and $\nu$ is computed from exact orthogonal-MS Satterthwaite formulas (per draw in Assurance Power). Standalone 2-way frequentist TOST requires $R \ge 2$ runs whenever $\sigma_{\text{run}} > 0$, because a single run's shift is confounded with site bias and unidentifiable without external priors.
 
 #### 3. Three-Way Bayesian LMM ROPE Power (Hierarchical Monte Carlo)
-For each simulated experiment $m = 1, \dots, M$, full hierarchical data are generated for Sites $A, B, C$. The estimated contrast vector $\hat{\boldsymbol{\delta}}_m = (\hat{\delta}_{BA}, \hat{\delta}_{CA})^\top$ and correlated $2\times 2$ covariance $\hat{\Sigma}_m$ (preserving the positive correlation induced by shared Reference Site $A$) are updated with the weakly informative prior $\boldsymbol{\delta} \sim \mathcal{N}(\mathbf{0}, \tau^2 I_2)$:
+For each simulated experiment $m = 1, \dots, M$, full hierarchical data are generated for Sites $A, B, C$ (using exact two-way within-site residual $df = IRK - I - R + 1$ for crossed runs, including $K = 1$). The estimated contrast vector $\hat{\boldsymbol{\delta}}_m = (\hat{\delta}_{BA}, \hat{\delta}_{CA})^\top$ and correlated $2\times 2$ covariance $\hat{\Sigma}_m$ (preserving the positive correlation induced by shared Reference Site $A$) are updated with the weakly informative prior $\boldsymbol{\delta} \sim \mathcal{N}(\mathbf{0}, \tau^2 I_2)$:
 
 $$\Sigma_{\text{post}} = \left(\hat{\Sigma}_m^{-1} + \tau^{-2} I_2\right)^{-1}, \qquad \boldsymbol{\mu}_{\text{post}} = \Sigma_{\text{post}} \hat{\Sigma}_m^{-1} \hat{\boldsymbol{\delta}}_m$$
 
-Trial $m$ succeeds iff every required contrast $\mathbf{c}_k^\top \boldsymbol{\delta}$ satisfies the Region of Practical Equivalence (ROPE) decision criterion (Kruschke, 2018) using Student-$t$ marginal posteriors with Satterthwaite df $\nu_{\text{eff}}$:
+Trial $m$ succeeds iff every required contrast $\mathbf{c}_k^\top \boldsymbol{\delta}$ satisfies the Region of Practical Equivalence (ROPE) decision criterion (Kruschke, 2018) using contrast-specific per-trial Satterthwaite Student-$t$ marginal posteriors:
 
 $$P\!\left(L < \mathbf{c}_k^\top \boldsymbol{\delta} < U \mid \mathbf{y}_m\right) \ge p_{\text{ROPE}}$$
+
+For single-run designs ($R = 1$ with $\sigma_{\text{run}} > 0$), both planning and Tab 4 PyMC inject the historical $\text{Student-}t(\nu_{\text{run}}, 0, s_{\text{run}})$ single-run shift prior so intervals remain calibrated. Boundary false equivalence is checked across all worst-case null vertices (including $(U,0)$, $(L,0)$, $(0,U)$, $(0,L)$, and $(-U/2, +U/2)$ in All Pairwise mode).
 
 #### 4. Assurance (Predictive) Power
 Standard plug-in power treats historical SDs as known constants, overstating success probability when historical df $\nu_c$ is small. Following the Bayesian assurance framework (O'Hagan, Stevens & Campbell, 2005), true variances are drawn from their Scaled-Inverse-$\chi^2$ posterior:
 
 $$\sigma_c^2 \sim \frac{\nu_c s_c^2}{\chi^2_{\nu_c}}$$
 
-and power is averaged over these draws.
+Receiving sites copied from Reference Site A share Site A's method-level variance draw (scaled by the inflation factor) plus independent receiving-site prior certainty spread so epistemic uncertainty is neither artificially averaged away nor blindly inherited from Site A's df.
 
 #### 5. Precision Comparability Power
 For testing $H_0: \sigma_{\text{IP}, \text{rec}} / \sigma_{\text{IP}, \text{ref}} \ge R_{\max}$ vs. $H_1: \sigma_{\text{IP}, \text{rec}} / \sigma_{\text{IP}, \text{ref}} < R_{\max}$ at true ratio $r$ (Chatfield & Borman, 2009; Burdick & Graybill, 1992):
@@ -165,7 +169,7 @@ def render_tab4_math_methods() -> None:
    Equivalence is declared iff $p_{\text{TOST}} = \max(p_L, p_U) < \alpha$ (equivalently, the $100(1 - 2\alpha)\%$ confidence interval $\hat{\delta} \pm t_{1-\alpha, \nu_{\text{Satt}}}\text{SE}$ lies strictly inside $[L, U]$).
 
 4. **Precision Comparability ($F$-Test; Burdick & Graybill, 1992; Chatfield & Borman, 2009):**
-   With estimated site intermediate precision SDs $\hat{s}_{\text{IP}, A}, \hat{s}_{\text{IP}, B}$ and df $\nu_A, \nu_B$, the one-sided $(1 - \alpha_{\text{prec}})$ upper confidence bound on $\sigma_{\text{IP}, B} / \sigma_{\text{IP}, A}$ is:
+   With REML-estimated site intermediate precision SDs $\hat{s}_{\text{IP}, A}, \hat{s}_{\text{IP}, B}$ and REML Fisher-information Satterthwaite df $\nu_A, \nu_B$ computed strictly on the analysis scale (guarded by independent-MS ANOVA df when a run component hits the zero boundary), the one-sided $(1 - \alpha_{\text{prec}})$ upper confidence bound on $\sigma_{\text{IP}, B} / \sigma_{\text{IP}, A}$ is:
 
    $$r_{\text{UCB}} = \frac{\hat{s}_{\text{IP}, B}}{\hat{s}_{\text{IP}, A}} \sqrt{F_{1-\alpha_{\text{prec}}, \nu_A, \nu_B}}$$
 
@@ -177,11 +181,11 @@ def render_tab4_math_methods() -> None:
 
 1. **Prior & Likelihood Specification:**
    - **Fixed Effects:** $\mu_A \sim \mathcal{N}(\bar{y},\, (10 s_y)^2)$, $\delta_{BA}, \delta_{CA} \sim \mathcal{N}(0,\, \tau_{\text{prior}}^2)$, with deterministic contrast $\delta_{CB} = \delta_{CA} - \delta_{BA}$.
-   - **Weakly Informative Half-$t_3$ SD Priors (Gelman, 2006) & Non-Centered Parameterization (Papaspiliopoulos, Roberts & Sköld, 2007; Betancourt & Girolami, 2015):**
+   - **Weakly Informative Half-$t_4$ SD Priors (Gelman, 2006) & Non-Centered Parameterization (Papaspiliopoulos, Roberts & Sköld, 2007; Betancourt & Girolami, 2015):**
      Non-centered parameterizations decouple random-effect scale and location to prevent Neal's funnel geometry and NUTS divergences in small hierarchical studies. For each identifiable group $g \in \{\text{item},\, \text{site}\times\text{item},\, \text{run}_s\}$:
-     $$\sigma_g \sim \text{Half-}t_3(0, A_g), \qquad \mathbf{z}_g \sim \mathcal{N}(\mathbf{0}, I), \qquad \mathbf{u}_g = \sigma_g \mathbf{z}_g$$
-     where $A_{\text{item}} = 2.5 s_y$ and $A_{\text{within}} = 2.5 \max(s_{\text{within}}, 0.1 s_y)$.
-   - **Site Residual SDs & Intermediate Precision:** $\sigma_{\text{rep}, s} \sim \text{Half-}t_3(0, A_{\text{within}})$ per site $s \in \{A, B, C\}$, and deterministic $\sigma_{\text{IP}, s} = \sqrt{\sigma_{\text{run}, s}^2 + \sigma_{\text{rep}, s}^2}$.
+     $$\sigma_g \sim \text{Half-}t_4(0, A_g), \qquad \mathbf{z}_g \sim \mathcal{N}(\mathbf{0}, I), \qquad \mathbf{u}_g = \sigma_g \mathbf{z}_g$$
+     where $A_{\text{item}} = 1.5 s_y$ and $A_{\text{within}} = 1.5 \max(s_{\text{within}}, 0.1 s_y)$. When a site has only 1 observed run ($R = 1$) while planned $\sigma_{\text{run}, s} > 0$, an analytical $\text{Student-}t(\nu_{\text{run}, s}, 0, s_{\text{run}, s})$ shift is injected to account for the unidentifiable single-run confounding.
+   - **Site Residual SDs & Intermediate Precision:** $\sigma_{\text{rep}, s} \sim \text{Half-}t_4(0, A_{\text{within}})$ per site $s \in \{A, B, C\}$, and deterministic $\sigma_{\text{IP}, s} = \sqrt{\sigma_{\text{run}, s}^2 + \sigma_{\text{rep}, s}^2}$.
    - **Likelihood:**
      - *Default Normal:* $y_n \sim \mathcal{N}(\mu_n, \sigma_{\text{rep}, s(n)}^2)$
      - *Optional Robust Student-$t$ (Lange, Little & Taylor, 1989; Kruschke, 2013):* $y_n \sim \text{Student-}t(\nu_{\text{obs}}, \mu_n, \sigma_{\text{rep}, s(n)})$ with shifted exponential prior $(\nu_{\text{obs}} - 1) \sim \text{Exp}(1/29)$, down-weighting anomalous observations without ad-hoc outlier deletion.
@@ -192,7 +196,7 @@ def render_tab4_math_methods() -> None:
 
      $$P(L < \delta_k < U \mid \mathbf{y}) = \frac{1}{S}\sum_{t=1}^{S} \mathbb{I}\!\left(L < \delta_k^{(t)} < U\right) \ge p_{\text{ROPE}}$$
 
-     Must hold simultaneously for `B vs A` and `C vs A` (plus `C vs B` when *All Pairwise* is selected). Reported intervals are exact **ArviZ Highest Density Intervals (HDI)**.
+     Must hold simultaneously for `B vs A` and `C vs A` (plus `C vs B` when *All Pairwise* is selected — Bayesian Intersection–Union rule). The joint posterior probability $P(\forall k, L < \delta_k < U \mid \mathbf{y})$ is also reported for transparency. Reported intervals are exact **ArviZ Highest Density Intervals (HDI)**.
    - **Bayesian Precision Check:** For each receiving site $s \in \{B, C\}$:
 
      $$P\!\left(\frac{\sigma_{\text{IP}, s}}{\sigma_{\text{IP}, A}} < R_{\max} \;\middle|\; \mathbf{y}\right) \ge 1 - \alpha_{\text{prec}}$$

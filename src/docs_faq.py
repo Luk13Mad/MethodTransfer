@@ -118,7 +118,9 @@ Real labs rarely have unlimited material, instruments, or analyst time. Here is 
 **Scenario A — "We only have 1 day at the receiving lab (`Runs = 1`)"**
 - You *can* enter `Runs = 1` in Tab 2.
 - If `Between-Run SD = 0`, everything works smoothly.
-- If `Between-Run SD > 0`, watch the power readout and warning banner: a single run's calibration/day offset shifts every sample at that site together, capping your achievable power no matter how many replicates you add. In Tab 4 Evaluation, a single `run_id` also makes between-run drift statistically inseparable from permanent site bias.
+- If `Between-Run SD > 0`, a single run's calibration/day shift moves every sample at that site together and is **confounded with fixed site bias** (not within-site residual noise):
+  - In **Two-Way Frequentist TOST**, standalone equivalence is **unidentifiable** (`Power = 0%`) because a single run cannot estimate or bound between-run drift; you must run `Runs >= 2` (or justify `Between-Run SD = 0`).
+  - In **Three-Way Bayesian LMM**, both Tab 2 Planning and Tab 4 PyMC explicitly inject your historical `Between-Run SD` prior as a `Student-t` shift so posterior intervals remain calibrated—but conclusions then rely directly on that historical prior rather than standalone run evidence.
 - *Lab workaround:* If you must finish in one calendar day, consider executing **2 independent calibrations, 2 instruments, or 2 analysts** on that day and logging them as `Run-01` and `Run-02` (`Runs = 2`).
 
 **Scenario B — "We only have 2 or 3 lots available to ship"**

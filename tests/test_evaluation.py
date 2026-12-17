@@ -281,3 +281,69 @@ def test_pooled_residuals_and_prior_sensitivity():
     sens_df = run_prior_sensitivity_analysis(plan_3, df_3, ev_3_pool)
     assert len(sens_df) == 6  # 3 prior regimes x 2 comparisons (vs_reference)
     assert sens_df["Prior Regime"].nunique() == 3
+    assert res_3_pool.diagnostics.get("joint_rope_prob") is not None
+    assert 0.0 <= float(res_3_pool.diagnostics["joint_rope_prob"]) <= 1.0
+
+
+def test_tost_log_scale_ip_df_and_nested_paired_t_reduction():
+    """Verify tost.py computes site_ip_dfs on analysis-scale _y (not raw scale) and handles nested R=1,K=1."""
+    # 1. Multi-decade relative_log data: scaling all observations by 10x must leave site_ip_dfs identical
+    rng = np.random.default_rng(77)
+    rows = []
+    for s in ("Site A", "Site B"):
+        v_r = rng.normal(0, 0.05, size=4)
+        for i_c, c_val in enumerate((10.0, 100.0, 1000.0)):
+            for r_i in range(4):
+                for k_i in range(3):
+                    y_ln = math.log(c_val) + v_r[r_i] + rng.normal(0, 0.02)
+                    rows.append(
+                        {
+                            "site": s,
+                            "item_id": f"Conc-{i_c}",
+                            "run_id": f"{s}-R{r_i}",
+                            "replicate": k_i + 1,
+                            "observed_value": math.exp(y_ln),
+                        }
+                    )
+    df_log = pd.DataFrame(rows)
+    plan_log = _make_plan("two_way", scale="relative_log", include_precision=True)
+    ev = TwoWayTOSTEvaluator()
+    res1 = ev.evaluate(plan_log, df_log)
+
+    df_log_scaled = df_log.copy()
+    df_log_scaled["observed_value"] = df_log_scaled["observed_value"] * 17.3
+    res2 = ev.evaluate(plan_log, df_log_scaled)
+    assert math.isclose(
+        res1.diagnostics["site_ip_dfs"]["Site A"],
+        res2.diagnostics["site_ip_dfs"]["Site A"],
+        rel_tol=1e-4,
+    )
+
+    # 2. Nested R=1, K=1 (unique run_id per item) reduces cleanly to exact paired t-test
+    plan_nested = _make_plan("two_way", scale="absolute", pairing="paired")
+    plan_nested.design = DesignSpec(n_items=6, n_runs=1, n_reps=1, pairing="paired", run_structure="nested")
+    df_nested = simulate_completed_experiment(plan_nested, true_bias_b=0.1, seed=88)
+    res_nested = ev.evaluate(plan_nested, df_nested)
+    assert res_nested.comparisons[0].df == 5.0
+
+    # 3. Low-magnitude trace assay simulation does not round values to 0.0
+    plan_trace = _make_plan("two_way", scale="relative_log")
+    for su in plan_trace.sites.values():
+        su.mean = 1e-5
+    df_trace = simulate_completed_experiment(plan_trace, true_bias_b=0.0, seed=91)
+    assert (df_trace["observed_value"] > 0).all()
+
+
+def test_three_way_single_run_injects_historical_prior_shift():
+    """Option (a): R=1 with planned run_sd > 0 must inject Student-t shift prior so H0 boundary is controlled."""
+    plan_r1 = _make_plan("three_way", scale="absolute", three_way_mode="vs_reference")
+    for su in plan_r1.sites.values():
+        su.run_sd = VarianceComponent(sd=0.8, df=15.0)
+        su.rep_sd = VarianceComponent(sd=0.25, df=20.0)
+    plan_r1.design = DesignSpec(n_items=3, n_runs=1, n_reps=3, pairing="paired", run_structure="crossed")
+    df_r1 = simulate_completed_experiment(plan_r1, true_bias_b=2.0, true_bias_c=0.0, seed=404)
+    ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=300, n_draws=400, run_ppc=False)
+    res = ev.evaluate(plan_r1, df_r1)
+    assert any("Injected the plan's historical Between-Run SD prior" in w for w in res.warnings)
+    # Posterior SD for B vs A must reflect the historical run_sd (~sqrt(2)*0.8 ≈ 1.13), NOT tiny rep_sd/3 (~0.12)!
+    assert res.comparisons[0].se_or_sd > 0.75

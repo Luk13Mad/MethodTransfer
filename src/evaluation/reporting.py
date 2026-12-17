@@ -97,7 +97,8 @@ def simulate_completed_experiment(
             + float(rng.normal(0.0, rep_sd))
         )
         raw_val = math.exp(y_val) if is_log else y_val
-        obs_vals.append(round(raw_val, 4))
+        # Preserve 8 significant figures across all assay magnitudes (avoids zeroing low-level trace assays)
+        obs_vals.append(float(f"{raw_val:.8g}"))
 
     rs["observed_value"] = obs_vals
     rs["measurement_date"] = "2026-12-14"
@@ -138,6 +139,12 @@ def generate_evaluation_report_markdown(
         f"- **Pre-Specified Equivalence Margin:** {format_margin_display(plan)}",
         f"- **Mean Equivalence:** {'PASS' if result.passed_mean_all else 'FAIL'}",
     ]
+    joint_rp = result.diagnostics.get("joint_rope_prob")
+    if joint_rp is not None:
+        lines.append(
+            f"- **Joint Posterior P(all contrasts ∈ ROPE | data):** {float(joint_rp):.2%} "
+            "(decision rule uses per-contrast marginal IUT ROPE thresholds)"
+        )
     if result.passed_precision_all is not None:
         lines.append(
             f"- **Precision Comparability (SD Ratio < {plan.criteria.max_sd_ratio:.2f}x):** "

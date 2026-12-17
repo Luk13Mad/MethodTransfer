@@ -29,6 +29,9 @@ htmlcov/
 # Streamlit secrets & local config
 .streamlit/secrets.toml
 
+# Local exploratory notebooks & generated slide outputs
+notebook/
+
 # Exported study artifacts (keep sample_data/*.csv tracked)
 MT-*_DoE_Workbook.xlsx
 MT-*_RunSheet.csv

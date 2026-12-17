@@ -67,6 +67,9 @@ class SiteUncertainty:
     rep_sd: VarianceComponent
     source: SourceKind = "manual"
     n_observations: int | None = None
+    ip_df_override: float | None = None
+    copied_from_site: str | None = None
+    copied_inflation: float = 1.0
 
     @property
     def intermediate_precision_sd(self) -> float:
@@ -75,7 +78,14 @@ class SiteUncertainty:
 
     @property
     def intermediate_precision_df(self) -> float:
-        """Welch-Satterthwaite effective degrees of freedom for intermediate precision."""
+        """Welch-Satterthwaite effective degrees of freedom for intermediate precision.
+
+        Uses `ip_df_override` when available (e.g., exact independent-MS ANOVA/REML df
+        or combined-IP manual entry) so negatively-correlated ANOVA components or split
+        manual IP inputs never distort the effective degrees of freedom.
+        """
+        if self.ip_df_override is not None and self.ip_df_override > 0:
+            return float(self.ip_df_override)
         v_run = self.run_sd.sd ** 2
         v_rep = self.rep_sd.sd ** 2
         total_v = v_run + v_rep
@@ -323,6 +333,9 @@ class TransferPlan:
                 rep_sd=VarianceComponent(**v["rep_sd"]),
                 source=v.get("source", "manual"),
                 n_observations=v.get("n_observations"),
+                ip_df_override=v.get("ip_df_override"),
+                copied_from_site=v.get("copied_from_site"),
+                copied_inflation=float(v.get("copied_inflation", 1.0)),
             )
             for k, v in data["sites"].items()
         }

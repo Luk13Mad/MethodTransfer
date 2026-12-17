@@ -288,3 +288,132 @@ def test_variance_budget_shares_exact_and_sum_to_100():
         100.0,
         abs_tol=1e-4,
     )
+
+
+def test_unidentifiable_single_obs_and_single_run_calibration():
+    sites = _make_sites(3, run_sd=0.6, rep_sd=0.4, df=20.0)
+    shared = SharedUncertainty(item_sd=VarianceComponent(sd=1.5, df=15.0))
+    d_111 = DesignSpec(n_items=1, n_runs=1, n_reps=1, pairing="paired")
+
+    # 1 observation per site -> 0 df -> unidentifiable -> power must be 0.0
+    res2 = analyze_power(
+        sites, shared, EquivalenceCriteria(transfer_type="two_way", lower_margin=-2.0, upper_margin=2.0), d_111
+    )
+    res3 = analyze_power(
+        sites, shared, EquivalenceCriteria(transfer_type="three_way", lower_margin=-2.0, upper_margin=2.0), d_111
+    )
+    assert res2.joint_power == 0.0
+    assert res3.joint_power == 0.0
+    assert any("Unidentifiable" in n for n in res3.notes)
+
+    # Single run (R=1) with run_sd > 0 must NOT inflate false equivalence rate
+    # and must NOT outperform R=2 (monotonicity in runs when run_sd > 0)
+    d_r1 = DesignSpec(n_items=3, n_runs=1, n_reps=3, pairing="paired")
+    d_r2 = DesignSpec(n_items=3, n_runs=2, n_reps=3, pairing="paired")
+    crit_3 = EquivalenceCriteria(
+        transfer_type="three_way",
+        lower_margin=-3.0,
+        upper_margin=3.0,
+        use_assurance_power=False,
+        n_mc_sims=1000,
+    )
+    res_r1 = analyze_power(sites, shared, crit_3, d_r1)
+    res_r2 = analyze_power(sites, shared, crit_3, d_r2)
+    assert res_r1.boundary_false_equiv_rate is not None
+    assert res_r1.boundary_false_equiv_rate < 0.10
+    assert res_r2.joint_power >= res_r1.joint_power
+
+    # Standalone 2-way frequentist TOST is unidentifiable when R=1 and run_sd > 0
+    res2_r1 = analyze_power(
+        {"Site A": sites["Site A"], "Site B": sites["Site B"]},
+        shared,
+        EquivalenceCriteria(transfer_type="two_way", lower_margin=-3.0, upper_margin=3.0),
+        d_r1,
+    )
+    assert res2_r1.joint_power == 0.0
+    assert any("Unidentifiable" in n for n in res2_r1.notes)
+
+
+def test_w_space_quadrature_exact_at_small_df():
+    """Verify 64-point Gauss-Legendre in w-space eliminates the df < 2 chi2 singularity error."""
+    from scipy import integrate, stats
+
+    for df in (1.0, 1.2, 1.5):
+        se = 0.15
+        gl_val = exact_tost_power(delta=0.0, lower_margin=-2.0, upper_margin=2.0, se=se, df=df, alpha=0.05)
+        t_crit = float(stats.t.ppf(0.95, df))
+        w_max = 4.0 / (2.0 * t_crit * se)
+
+        def integrand(w: float) -> float:
+            if w <= 0:
+                return 0.0
+            log_fw = (
+                math.log(2.0)
+                + 0.5 * df * math.log(0.5 * df)
+                - math.lgamma(0.5 * df)
+                + (df - 1.0) * math.log(w)
+                - 0.5 * df * w * w
+            )
+            p = max(stats.norm.cdf(2.0 / se - t_crit * w) - stats.norm.cdf(-2.0 / se + t_crit * w), 0.0)
+            return p * math.exp(log_fw)
+
+        exact_val, _ = integrate.quad(integrand, 0.0, w_max, epsabs=1e-12, epsrel=1e-12)
+        # df=1.0 is C^infinity in w-space (<1e-10 error); fractional df in (1, 2) has <2e-5 error (vs 6e-3 before)
+        tol = 1e-8 if df == 1.0 else 1e-4
+        assert math.isclose(gl_val, exact_val, abs_tol=tol)
+
+
+def test_crossed_k1_precision_power_recovers_two_way_residual_df():
+    """Crossed designs with K=1 and I>=2, R>=2 must use (I-1)*(R-1) residual df, not divide rep_var by I."""
+    sites = {
+        "Site A": SiteUncertainty("Site A", 100.0, VarianceComponent(0.1, 30.0), VarianceComponent(1.0, 30.0)),
+        "Site B": SiteUncertainty("Site B", 100.0, VarianceComponent(0.45, 30.0), VarianceComponent(1.0, 30.0)),
+        "Site C": SiteUncertainty("Site C", 100.0, VarianceComponent(0.1, 30.0), VarianceComponent(1.0, 30.0)),
+    }
+    shared = SharedUncertainty(item_sd=VarianceComponent(1.0, 20.0))
+    d_k1 = DesignSpec(n_items=6, n_runs=6, n_reps=1, pairing="paired", run_structure="crossed")
+
+    # True IP_B / IP_A = sqrt(0.45^2 + 1) / sqrt(0.1^2 + 1) = 1.091 < 1.5 with 25 residual df!
+    res2 = analyze_power(
+        {"Site A": sites["Site A"], "Site B": sites["Site B"]},
+        shared,
+        EquivalenceCriteria(
+            transfer_type="two_way",
+            lower_margin=-5.0,
+            upper_margin=5.0,
+            include_precision_check=True,
+            max_sd_ratio=1.5,
+            use_assurance_power=False,
+        ),
+        d_k1,
+    )
+    res3 = analyze_power(
+        sites,
+        shared,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            lower_margin=-5.0,
+            upper_margin=5.0,
+            include_precision_check=True,
+            max_sd_ratio=1.5,
+            use_assurance_power=False,
+            n_mc_sims=1200,
+        ),
+        d_k1,
+    )
+    # Exact analytical F-test power at ratio=1.091, R_max=1.5, df_A=29.9, df_B=26.3 is ~0.50
+    # (previously collapsed to 0.152 in 2-way and 0.027 in 3-way due to missing (I-1)(R-1) residual df)
+    assert res2.precision_power is not None and res2.precision_power > 0.45
+    assert res3.precision_power is not None and res3.precision_power > 0.35
+
+
+def test_orthogonal_satterthwaite_df_for_site_by_item_interaction():
+    """Paired design with run_sd=0 and si_sd>0 must yield df = I - 1 (exact item-difference MS)."""
+    sites = _make_sites(2, run_sd=0.0, rep_sd=1.0, df=30.0)
+    shared = SharedUncertainty(
+        item_sd=VarianceComponent(2.0, 20.0),
+        site_by_item_sd=VarianceComponent(0.1, 20.0),
+    )
+    des = DesignSpec(n_items=3, n_runs=1, n_reps=2, pairing="paired", run_structure="crossed")
+    _, df_eff, _ = compute_pairwise_se_and_df(sites["Site A"], sites["Site B"], shared, des)
+    assert math.isclose(df_eff, 2.0, rel_tol=1e-6)

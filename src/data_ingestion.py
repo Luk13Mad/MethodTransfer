@@ -169,14 +169,30 @@ def auto_detect_columns(df: pd.DataFrame) -> dict[str, str | None]:
     }
 
 
+def _satterthwaite_linear_combo_df(
+    terms: list[tuple[float, float, float]],
+    fallback_df: float = 1.0,
+) -> float:
+    """Satterthwaite (1946) effective df for a linear combination sum_k c_k * MS_k.
+
+    Args:
+        terms: list of (coefficient c_k, mean square MS_k, df_k) for independent MS terms.
+    """
+    est = sum(c * ms for c, ms, _ in terms)
+    denom = sum(((c * ms) ** 2) / df for c, ms, df in terms if df > 0 and ms > 0 and c != 0)
+    if est > 0 and denom > 0:
+        return float(max((est ** 2) / denom, 1.0))
+    return float(max(fallback_df, 1.0))
+
+
 def _one_way_random_effects_anova(
     values: np.ndarray,
     groups: np.ndarray,
-) -> tuple[float, float, float, float]:
+) -> tuple[float, float, float, float, float]:
     """One-way random-effects ANOVA (handles unbalanced groups via Satterthwaite).
 
     Returns:
-        (between_sd, between_df, within_sd, within_df)
+        (between_sd, between_df, within_sd, within_df, ip_df)
     """
     n_total = len(values)
     unique_groups, inv = np.unique(groups, return_inverse=True)
@@ -185,7 +201,7 @@ def _one_way_random_effects_anova(
         # Cannot separate between-group from within-group variance
         overall_sd = float(np.std(values, ddof=1)) if n_total > 1 else 0.0
         overall_df = float(max(n_total - 1, 1))
-        return 0.0, 1.0, overall_sd, overall_df
+        return 0.0, 1.0, overall_sd, overall_df, overall_df
 
     grand_mean = float(np.mean(values))
     counts = np.bincount(inv).astype(float)
@@ -208,23 +224,289 @@ def _one_way_random_effects_anova(
     var_between = max((ms_between - ms_within) / k0, 0.0) if k0 > 0 else 0.0
     var_within = max(ms_within, 0.0)
 
-    # Satterthwaite (1946) effective df for a linear combination of two independent MS terms
-    # (here MS_between - MS_within):
-    #   nu_hat = (MS_b - MS_w)^2 / (MS_b^2 / df_b + MS_w^2 / df_w)
+    # Satterthwaite (1946) effective df for MS_between - MS_within
     if var_between > 0 and ms_between > ms_within:
-        denom = (ms_between ** 2) / df_between
-        if df_within > 0 and ms_within > 0:
-            denom += (ms_within ** 2) / df_within
-        df_var_between = ((ms_between - ms_within) ** 2) / denom if denom > 0 else df_between
-        df_var_between = max(min(df_var_between, df_between * 2.0), 1.0)
+        df_var_between = _satterthwaite_linear_combo_df(
+            [(1.0, ms_between, df_between), (-1.0, ms_within, df_within)],
+            fallback_df=df_between,
+        )
+        df_var_between = max(min(df_var_between, df_between), 1.0)
     else:
         df_var_between = max(df_between, 1.0)
+
+    # Exact independent-MS Satterthwaite df for total within-site variance (var_b + var_w):
+    #   sigma_total^2 = (1/k0) * MS_between + (1 - 1/k0) * MS_within
+    if k0 > 1.0 and ms_between > ms_within:
+        c1 = 1.0 / k0
+        c2 = 1.0 - c1
+        df_total = _satterthwaite_linear_combo_df(
+            [(c1, ms_between, df_between), (c2, ms_within, df_within)],
+            fallback_df=df_within,
+        )
+    elif k0 > 0:
+        # When var_between truncated at 0, still reflect uncertainty of linear MS combination
+        c1 = min(1.0 / k0, 1.0)
+        c2 = max(1.0 - c1, 0.0)
+        df_total = _satterthwaite_linear_combo_df(
+            [(c1, ms_between, df_between), (c2, ms_within, df_within)],
+            fallback_df=df_within,
+        )
+    else:
+        df_total = max(df_within, 1.0)
 
     return (
         float(math.sqrt(var_between)),
         float(df_var_between),
         float(math.sqrt(var_within)),
         float(max(df_within, 1.0)),
+        float(max(df_total, 1.0)),
+    )
+
+
+def _two_way_crossed_henderson_anova(
+    y: np.ndarray,
+    items: np.ndarray,
+    runs: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Exact Henderson Method III (fitting constants) ANOVA for crossed item x run layouts.
+
+    Handles both balanced and unbalanced layouts (including K = 1 replicate per cell) without
+    confounding run variance into item_sd or using unadjusted residual df.
+
+    Returns:
+        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df)
+    """
+    n = len(y)
+    _, item_inv = np.unique(items, return_inverse=True)
+    _, run_inv = np.unique(runs, return_inverse=True)
+    n_items = int(item_inv.max()) + 1
+    n_runs = int(run_inv.max()) + 1
+
+    z_item = np.zeros((n, n_items), dtype=float)
+    z_item[np.arange(n), item_inv] = 1.0
+    z_run = np.zeros((n, n_runs), dtype=float)
+    z_run[np.arange(n), run_inv] = 1.0
+
+    # Orthogonal projections via QR / least squares
+    z_both = np.hstack([z_item, z_run])
+    coef_both, _, rank_both, _ = np.linalg.lstsq(z_both, y, rcond=None)
+    yhat_both = z_both @ coef_both
+
+    # Projection onto items alone and runs alone
+    item_counts = np.bincount(item_inv).astype(float)
+    item_means = np.bincount(item_inv, weights=y) / item_counts
+    yhat_item = item_means[item_inv]
+
+    run_counts = np.bincount(run_inv).astype(float)
+    run_means = np.bincount(run_inv, weights=y) / run_counts
+    yhat_run = run_means[run_inv]
+
+    # Exact orthogonal sums of squares:
+    #   SS_e            = ||y - P_{I+R} y||^2,        df_e    = N - rank([Z_I, Z_R])
+    #   SS_{run|item}   = ||P_{I+R} y - P_I y||^2,    df_run  = rank([Z_I, Z_R]) - I
+    #   SS_{item|run}   = ||P_{I+R} y - P_R y||^2,    df_item = rank([Z_I, Z_R]) - R
+    ss_e = float(np.sum((y - yhat_both) ** 2))
+    df_e = float(n - rank_both)
+    ss_run_adj = float(np.sum((yhat_both - yhat_item) ** 2))
+    df_run = float(rank_both - n_items)
+    ss_item_adj = float(np.sum((yhat_both - yhat_run) ** 2))
+    df_item = float(rank_both - n_runs)
+
+    # Cell count matrix n_{ij} for exact Henderson III trace coefficients:
+    #   E[SS_{run|item}]  = df_run  * sigma_rep^2 + (N - sum_i sum_j n_{ij}^2 / n_{i.}) * sigma_run^2
+    #   E[SS_{item|run}]  = df_item * sigma_rep^2 + (N - sum_j sum_i n_{ij}^2 / n_{.j}) * sigma_item^2
+    cell_mat = np.zeros((n_items, n_runs), dtype=float)
+    np.add.at(cell_mat, (item_inv, run_inv), 1.0)
+    k_run = (
+        (float(n) - float(np.sum(np.sum(cell_mat ** 2, axis=1) / item_counts))) / df_run
+        if df_run > 0
+        else 0.0
+    )
+    k_item = (
+        (float(n) - float(np.sum(np.sum(cell_mat ** 2, axis=0) / run_counts))) / df_item
+        if df_item > 0
+        else 0.0
+    )
+
+    ms_e = ss_e / df_e if df_e > 0 else 0.0
+    ms_run = ss_run_adj / df_run if df_run > 0 else 0.0
+    ms_item = ss_item_adj / df_item if df_item > 0 else 0.0
+
+    var_rep = max(ms_e, 0.0)
+    var_run = max((ms_run - ms_e) / k_run, 0.0) if (k_run > 0 and df_run > 0) else 0.0
+    var_item = max((ms_item - ms_e) / k_item, 0.0) if (k_item > 0 and df_item > 0) else 0.0
+
+    if var_run > 0 and df_run > 0 and df_e > 0:
+        df_var_run = min(
+            _satterthwaite_linear_combo_df(
+                [(1.0, ms_run, df_run), (-1.0, ms_e, df_e)], fallback_df=df_run
+            ),
+            df_run,
+        )
+    else:
+        df_var_run = max(df_run, 1.0)
+
+    if var_item > 0 and df_item > 0 and df_e > 0:
+        df_var_item = min(
+            _satterthwaite_linear_combo_df(
+                [(1.0, ms_item, df_item), (-1.0, ms_e, df_e)], fallback_df=df_item
+            ),
+            df_item,
+        )
+    else:
+        df_var_item = max(df_item, 1.0)
+
+    # Exact independent-MS Satterthwaite df for site intermediate precision:
+    #   sigma_IP^2 = (1 / k_run) * MS_{run|item} + (1 - 1 / k_run) * MS_e
+    if df_run > 0 and df_e > 0 and k_run > 0:
+        c1 = min(1.0 / k_run, 1.0)
+        c2 = max(1.0 - c1, 0.0)
+        df_ip = _satterthwaite_linear_combo_df(
+            [(c1, ms_run, df_run), (c2, ms_e, df_e)], fallback_df=max(df_e, df_run)
+        )
+    elif df_e > 0:
+        df_ip = df_e
+    else:
+        df_ip = max(df_run, 1.0)
+
+    return (
+        float(math.sqrt(var_item)),
+        float(max(df_var_item, 1.0)),
+        float(math.sqrt(var_run)),
+        float(max(df_var_run, 1.0)),
+        float(math.sqrt(var_rep)),
+        float(max(df_e, 1.0)),
+        float(max(df_ip, 1.0)),
+    )
+
+
+def _two_way_nested_anova(
+    y: np.ndarray,
+    items: np.ndarray,
+    runs: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, bool]:
+    """Exact unbalanced two-stage nested ANOVA for runs nested within items (Searle et al., 1992).
+
+    Model: y_{ijk} = mu + u_i + v_{ij} + eps_{ijk}, with C = sum_i R_i distinct (item, run) cells.
+
+    Returns:
+        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df, run_rep_confounded)
+    """
+    n = len(y)
+    _, item_inv = np.unique(items, return_inverse=True)
+    cell_keys = np.array([f"{it}__{rn}" for it, rn in zip(items, runs)], dtype=object)
+    _, cell_inv = np.unique(cell_keys, return_inverse=True)
+
+    n_items = int(item_inv.max()) + 1
+    n_cells = int(cell_inv.max()) + 1
+
+    grand_mean = float(np.mean(y))
+    item_counts = np.bincount(item_inv).astype(float)
+    item_means = np.bincount(item_inv, weights=y) / item_counts
+
+    cell_counts = np.bincount(cell_inv).astype(float)
+    cell_means = np.bincount(cell_inv, weights=y) / cell_counts
+    # Map each cell back to its parent item
+    cell_parent_item = np.zeros(n_cells, dtype=int)
+    cell_parent_item[cell_inv] = item_inv
+
+    ss_item = float(np.sum(item_counts * (item_means - grand_mean) ** 2))
+    ss_run = float(np.sum(cell_counts * (cell_means - item_means[cell_parent_item]) ** 2))
+    ss_rep = float(np.sum((y - cell_means[cell_inv]) ** 2))
+
+    df_item = float(n_items - 1)
+    df_run = float(n_cells - n_items)
+    df_rep = float(n - n_cells)
+
+    ms_item = ss_item / df_item if df_item > 0 else 0.0
+    ms_run = ss_run / df_run if df_run > 0 else 0.0
+    ms_rep = ss_rep / df_rep if df_rep > 0 else 0.0
+
+    # Exact unbalanced Expected Mean Square coefficients (Searle et al., 1992):
+    #   E[MS_rep]  = sigma_rep^2
+    #   E[MS_run]  = sigma_rep^2 + k1 * sigma_run^2
+    #   E[MS_item] = sigma_rep^2 + k2 * sigma_run^2 + k3 * sigma_item^2
+    sum_nij_sq_by_item = np.bincount(cell_parent_item, weights=cell_counts ** 2, minlength=n_items)
+    term_within_item = float(np.sum(sum_nij_sq_by_item / item_counts))
+    k1 = (float(n) - term_within_item) / df_run if df_run > 0 else 0.0
+    k2 = (term_within_item - float(np.sum(cell_counts ** 2)) / float(n)) / df_item if df_item > 0 else 0.0
+    k3 = (float(n) - float(np.sum(item_counts ** 2)) / float(n)) / df_item if df_item > 0 else 0.0
+
+    if df_rep <= 0:
+        # K = 1 per nested run: run and repeatability are confounded into total IP variance = MS_run
+        var_ip = max(ms_run, 0.0)
+        var_item = max((ms_item - ms_run) / k3, 0.0) if (k3 > 0 and df_item > 0) else 0.0
+        df_var_item = (
+            min(
+                _satterthwaite_linear_combo_df(
+                    [(1.0, ms_item, df_item), (-1.0, ms_run, df_run)], fallback_df=df_item
+                ),
+                df_item,
+            )
+            if (var_item > 0 and df_item > 0 and df_run > 0)
+            else max(df_item, 1.0)
+        )
+        return (
+            float(math.sqrt(var_item)),
+            float(max(df_var_item, 1.0)),
+            0.0,
+            max(df_run, 1.0),
+            float(math.sqrt(var_ip)),
+            float(max(df_run, 1.0)),
+            float(max(df_run, 1.0)),
+            True,
+        )
+
+    var_rep = max(ms_rep, 0.0)
+    var_run = max((ms_run - ms_rep) / k1, 0.0) if (k1 > 0 and df_run > 0) else 0.0
+
+    # Unbiased item variance estimator:
+    #   L_item = MS_item - (k2/k1)*MS_run - (1 - k2/k1)*MS_rep   =>   E[L_item] = k3 * sigma_item^2
+    a_ratio = (k2 / k1) if k1 > 0 else 0.0
+    l_item = ms_item - a_ratio * ms_run - (1.0 - a_ratio) * ms_rep
+    var_item = max(l_item / k3, 0.0) if (k3 > 0 and df_item > 0) else 0.0
+
+    if var_run > 0 and df_run > 0:
+        df_var_run = min(
+            _satterthwaite_linear_combo_df(
+                [(1.0, ms_run, df_run), (-1.0, ms_rep, df_rep)], fallback_df=df_run
+            ),
+            df_run,
+        )
+    else:
+        df_var_run = max(df_run, 1.0)
+
+    if var_item > 0 and df_item > 0:
+        df_var_item = min(
+            _satterthwaite_linear_combo_df(
+                [(1.0, ms_item, df_item), (-a_ratio, ms_run, df_run), (-(1.0 - a_ratio), ms_rep, df_rep)],
+                fallback_df=df_item,
+            ),
+            df_item,
+        )
+    else:
+        df_var_item = max(df_item, 1.0)
+
+    # Exact independent-MS Satterthwaite df for intermediate precision:
+    #   sigma_IP^2 = (1/k1) * MS_run + (1 - 1/k1) * MS_rep
+    if df_run > 0 and k1 > 0:
+        c1 = min(1.0 / k1, 1.0)
+        c2 = max(1.0 - c1, 0.0)
+        df_ip = _satterthwaite_linear_combo_df(
+            [(c1, ms_run, df_run), (c2, ms_rep, df_rep)], fallback_df=df_rep
+        )
+    else:
+        df_ip = max(df_rep, 1.0)
+
+    return (
+        float(math.sqrt(var_item)),
+        float(max(df_var_item, 1.0)),
+        float(math.sqrt(var_run)),
+        float(max(df_var_run, 1.0)),
+        float(math.sqrt(var_rep)),
+        float(max(df_rep, 1.0)),
+        float(max(df_ip, 1.0)),
+        False,
     )
 
 
@@ -234,8 +516,8 @@ def _estimate_single_site_components(
     item_col: str | None,
     run_col: str | None,
     scale: ScaleType,
-) -> tuple[float, VarianceComponent, VarianceComponent, VarianceComponent | None, list[str]]:
-    """Estimate mean, run_sd, rep_sd, and optional within-site item_sd from a site subset."""
+) -> tuple[float, VarianceComponent, VarianceComponent, VarianceComponent | None, float, bool, list[str]]:
+    """Estimate mean, run_sd, rep_sd, optional within-site item_sd, IP df, and crossed flag."""
     notes: list[str] = []
     raw_vals = pd.to_numeric(sub_df[val_col], errors="coerce").dropna().to_numpy(dtype=float)
     valid_mask = pd.to_numeric(sub_df[val_col], errors="coerce").notna()
@@ -258,89 +540,86 @@ def _estimate_single_site_components(
     has_run = bool(run_col and run_col in clean_df.columns and clean_df[run_col].nunique(dropna=True) >= 2)
 
     item_vc: VarianceComponent | None = None
+    is_crossed_site = True
 
     if has_item and has_run:
         items = clean_df[item_col].astype(str).to_numpy()
         runs = clean_df[run_col].astype(str).to_numpy()
-        # Check if runs are crossed with items or nested within items:
-        # If the same run label appears across multiple items, treat as crossed; else nested.
+        # If any run label appears across multiple items, treat as crossed; else nested within item.
         run_item_counts = clean_df.groupby(run_col)[item_col].nunique()
-        is_crossed = bool((run_item_counts > 1).any())
+        is_crossed_site = bool((run_item_counts > 1).any())
 
-        # Within (item, run) cell residuals give pure repeatability
-        cell_keys = (clean_df[item_col].astype(str) + "__" + clean_df[run_col].astype(str)).to_numpy()
-        unique_cells, cell_inv = np.unique(cell_keys, return_inverse=True)
-        n_cells = len(unique_cells)
-        cell_counts = np.bincount(cell_inv).astype(float)
-        cell_means = np.bincount(cell_inv, weights=y) / cell_counts
+        n_items_u = int(clean_df[item_col].nunique())
+        n_runs_u = int(clean_df[run_col].nunique())
 
-        if len(y) > n_cells:
-            ss_rep = float(np.sum((y - cell_means[cell_inv]) ** 2))
-            df_rep = float(len(y) - n_cells)
-            ms_rep = ss_rep / df_rep
+        if is_crossed_site:
+            (
+                item_sd_est,
+                item_df_est,
+                run_sd_est,
+                run_df_est,
+                rep_sd_est,
+                rep_df_est,
+                ip_df_est,
+            ) = _two_way_crossed_henderson_anova(y, items, runs)
+            notes.append(
+                f"Detected crossed item×run structure ({n_items_u} items, {n_runs_u} runs); "
+                "estimated via exact Henderson Method III ANOVA."
+            )
         else:
-            ms_rep = 0.0
-            df_rep = 1.0
+            (
+                item_sd_est,
+                item_df_est,
+                run_sd_est,
+                run_df_est,
+                rep_sd_est,
+                rep_df_est,
+                ip_df_est,
+                confounded,
+            ) = _two_way_nested_anova(y, items, runs)
+            n_cells = int(clean_df.groupby([item_col, run_col]).ngroups)
+            notes.append(
+                f"Detected nested run-within-item structure ({n_items_u} items, {n_cells} item-runs); "
+                "estimated via exact two-stage nested ANOVA."
+            )
+            if confounded:
+                notes.append(
+                    "Only 1 replicate per nested item-run; between-run and repeatability variance "
+                    "are confounded into total Intermediate Precision SD."
+                )
 
-        # Estimate item SD via one-way ANOVA on item means / observations
-        item_sd_est, item_df_est, within_item_sd, within_item_df = _one_way_random_effects_anova(y, items)
+        if run_sd_est == 0.0 and not (not is_crossed_site and len(y) == clean_df.groupby([item_col, run_col]).ngroups):
+            notes.append(
+                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f}); "
+                "Assurance Power treats a 0 SD as fixed unless a non-zero prior is pooled."
+            )
+
         item_vc = VarianceComponent(
             sd=item_sd_est,
             df=item_df_est,
             source="data",
-            notes=f"Across-item SD from {clean_df[item_col].nunique()} items",
+            notes=f"Across-item SD from {n_items_u} items",
         )
-
-        if is_crossed:
-            # Remove item fixed effects first, then decompose between-run vs residual
-            item_means_map = clean_df.assign(_y=y).groupby(item_col)["_y"].transform("mean").to_numpy()
-            y_item_centered = y - item_means_map
-            run_sd_est, run_df_est, resid_sd_est, resid_df_est = _one_way_random_effects_anova(
-                y_item_centered, runs
-            )
-            # Adjust residual df for item degrees of freedom removed
-            n_items_u = clean_df[item_col].nunique()
-            n_runs_u = clean_df[run_col].nunique()
-            if len(y) > n_cells and ms_rep > 0:
-                rep_sd_est = math.sqrt(ms_rep)
-                rep_df_est = df_rep
-            else:
-                adj_df = max(float(len(y) - n_items_u - n_runs_u + 1), 1.0)
-                ss_resid = (resid_sd_est ** 2) * resid_df_est
-                rep_sd_est = math.sqrt(max(ss_resid / adj_df, 0.0))
-                rep_df_est = adj_df
-            notes.append(
-                f"Detected crossed item×run structure ({n_items_u} items, {n_runs_u} runs)."
-            )
-        else:
-            # Runs nested within items: center within item, then ANOVA on (item, run) cells
-            item_means_map = clean_df.assign(_y=y).groupby(item_col)["_y"].transform("mean").to_numpy()
-            y_item_centered = y - item_means_map
-            run_sd_est, run_df_est, rep_sd_est, rep_df_est = _one_way_random_effects_anova(
-                y_item_centered, cell_keys
-            )
-            # Nested run df = n_cells - n_items
-            nested_df = max(float(n_cells - clean_df[item_col].nunique()), 1.0)
-            run_df_est = min(run_df_est, nested_df)
-            notes.append(
-                f"Detected nested run-within-item structure ({clean_df[item_col].nunique()} items, {n_cells} item-runs)."
-            )
-
         run_vc = VarianceComponent(
-            sd=float(run_sd_est),
-            df=float(run_df_est),
+            sd=run_sd_est,
+            df=run_df_est,
             source="data",
             notes="Estimated between-run SD from data",
         )
         rep_vc = VarianceComponent(
-            sd=float(rep_sd_est),
-            df=float(rep_df_est),
+            sd=rep_sd_est,
+            df=rep_df_est,
             source="data",
             notes="Estimated within-run repeatability SD from data",
         )
     elif has_run:
         runs = clean_df[run_col].astype(str).to_numpy()
-        run_sd_est, run_df_est, rep_sd_est, rep_df_est = _one_way_random_effects_anova(y, runs)
+        run_sd_est, run_df_est, rep_sd_est, rep_df_est, ip_df_est = _one_way_random_effects_anova(y, runs)
+        if run_sd_est == 0.0:
+            notes.append(
+                f"Note: Empirical Between-Run variance truncated at 0 (df={run_df_est:.1f}); "
+                "Assurance Power treats a 0 SD as fixed unless a non-zero prior is pooled."
+            )
         run_vc = VarianceComponent(
             sd=run_sd_est,
             df=run_df_est,
@@ -356,7 +635,8 @@ def _estimate_single_site_components(
         notes.append("No item column with >=2 levels; across-item SD not estimated from this file.")
     elif has_item:
         items = clean_df[item_col].astype(str).to_numpy()
-        item_sd_est, item_df_est, within_sd_est, within_df_est = _one_way_random_effects_anova(y, items)
+        item_sd_est, item_df_est, within_sd_est, within_df_est, _ = _one_way_random_effects_anova(y, items)
+        ip_df_est = within_df_est
         item_vc = VarianceComponent(
             sd=item_sd_est,
             df=item_df_est,
@@ -379,6 +659,7 @@ def _estimate_single_site_components(
     else:
         overall_sd = float(np.std(y, ddof=1)) if len(y) > 1 else 0.0
         overall_df = float(max(len(y) - 1, 1))
+        ip_df_est = overall_df
         run_vc = VarianceComponent(
             sd=0.0,
             df=1.0,
@@ -393,7 +674,7 @@ def _estimate_single_site_components(
         )
         notes.append("Single-level data (no item or run grouping); estimated total SD.")
 
-    return native_mean, run_vc, rep_vc, item_vc, notes
+    return native_mean, run_vc, rep_vc, item_vc, float(max(ip_df_est, 1.0)), is_crossed_site, notes
 
 
 @dataclass
@@ -438,13 +719,14 @@ def estimate_uncertainty_from_dataframe(
         work["_site"] = default_site_name
 
     site_results: dict[str, SiteUncertainty] = {}
+    site_is_crossed: dict[str, bool] = {}
     item_components: list[VarianceComponent] = []
     all_notes: list[str] = []
 
     detected_sites = list(dict.fromkeys(work["_site"].tolist()))
     for site_name in detected_sites:
         sub = work.loc[work["_site"] == site_name]
-        mean_val, run_vc, rep_vc, item_vc, notes = _estimate_single_site_components(
+        mean_val, run_vc, rep_vc, item_vc, ip_df_val, is_crossed_s, notes = _estimate_single_site_components(
             sub_df=sub,
             val_col=val_col,
             item_col=item_col,
@@ -458,14 +740,17 @@ def estimate_uncertainty_from_dataframe(
             rep_sd=rep_vc,
             source="data",
             n_observations=len(sub),
+            ip_df_override=ip_df_val,
         )
+        site_is_crossed[site_name] = is_crossed_s
         if item_vc is not None:
             item_components.append(item_vc)
         for n in notes:
             all_notes.append(f"[{site_name}] {n}")
 
-    # Pool across-item SD across sites (or compute directly after removing site means)
+    # Estimate across-item SD and (when multiple sites share items) site-by-item interaction SD
     site_by_item_vc = VarianceComponent(sd=0.0, df=30.0, source="manual", notes="Default 0")
+    multi_site_item_vc: VarianceComponent | None = None
     if item_col and item_col in work.columns and work[item_col].nunique(dropna=True) >= 2:
         y_all = np.log(work[val_col].to_numpy(dtype=float)) if scale == "relative_log" else work[val_col].to_numpy(dtype=float)
         # Center by site mean first so site bias does not inflate item SD
@@ -484,43 +769,114 @@ def estimate_uncertainty_from_dataframe(
                     if scale == "relative_log"
                     else shared_df[val_col].to_numpy(dtype=float)
                 )
-                # Cell means by (site, item)
-                cell_stats = shared_df.groupby(["_site", item_col])["_y"].agg(["mean", "count"]).reset_index()
+                # Cell means, observation counts, and distinct run counts per (site, item)
+                if run_col and run_col in shared_df.columns:
+                    cell_stats = (
+                        shared_df.groupby(["_site", item_col])
+                        .agg(
+                            mean=("_y", "mean"),
+                            count=("_y", "count"),
+                            n_runs=(run_col, "nunique"),
+                        )
+                        .reset_index()
+                    )
+                else:
+                    cell_stats = (
+                        shared_df.groupby(["_site", item_col])
+                        .agg(mean=("_y", "mean"), count=("_y", "count"))
+                        .reset_index()
+                    )
+                    cell_stats["n_runs"] = 1
+
                 piv = cell_stats.pivot(index=item_col, columns="_site", values="mean")
                 piv_complete = piv.dropna()
                 if piv_complete.shape[0] >= 2 and piv_complete.shape[1] >= 2:
-                    mat = piv_complete.to_numpy(dtype=float)
+                    comp_items = piv_complete.index
+                    comp_sites = list(piv_complete.columns)
+                    mat = piv_complete.to_numpy(dtype=float)  # (I_sh, S_sh)
+                    n_i_sh, n_s_sh = mat.shape
                     row_means = mat.mean(axis=1, keepdims=True)
                     col_means = mat.mean(axis=0, keepdims=True)
-                    grand = mat.mean()
+                    grand = float(mat.mean())
                     resid_mat = mat - row_means - col_means + grand
-                    df_int = float((mat.shape[0] - 1) * (mat.shape[1] - 1))
+                    df_int = float((n_i_sh - 1) * (n_s_sh - 1))
                     ms_int = float(np.sum(resid_mat ** 2)) / df_int
-                    # Subtract average within-cell variance contribution
-                    avg_n = float(cell_stats["count"].mean())
-                    avg_ip_var = float(
-                        np.mean([s.intermediate_precision_sd ** 2 for s in site_results.values()])
-                    )
-                    var_si = max(ms_int - avg_ip_var / max(avg_n, 1.0), 0.0)
+
+                    # Exact within-cell error contribution using per-cell harmonic weights:
+                    # - Crossed runs at site s: run mean v_{s.} cancels across items in col_means,
+                    #   so only sigma_rep,s^2 / n_{si} remains in resid_mat.
+                    # - Nested runs at site s: each cell averages R_{si} independent runs and n_{si} reps,
+                    #   so sigma_run,s^2 / R_{si} + sigma_rep,s^2 / n_{si} remains in resid_mat.
+                    cnt_piv = cell_stats.pivot(index=item_col, columns="_site", values="count").loc[comp_items, comp_sites]
+                    run_piv = cell_stats.pivot(index=item_col, columns="_site", values="n_runs").loc[comp_items, comp_sites]
+                    cell_err_terms: list[tuple[float, float, float]] = []
+                    v_cell_err = 0.0
+                    for s_name in comp_sites:
+                        su = site_results[s_name]
+                        inv_n_avg = float(np.mean(1.0 / np.maximum(cnt_piv[s_name].to_numpy(dtype=float), 1.0)))
+                        rep_contrib = (su.rep_sd.sd ** 2) * inv_n_avg / float(n_s_sh)
+                        v_cell_err += rep_contrib
+                        if rep_contrib > 0:
+                            cell_err_terms.append((-1.0, rep_contrib, su.rep_sd.df))
+                        if not site_is_crossed.get(s_name, True) and su.run_sd.sd > 0:
+                            inv_r_avg = float(np.mean(1.0 / np.maximum(run_piv[s_name].to_numpy(dtype=float), 1.0)))
+                            run_contrib = (su.run_sd.sd ** 2) * inv_r_avg / float(n_s_sh)
+                            v_cell_err += run_contrib
+                            cell_err_terms.append((-1.0, run_contrib, su.run_sd.df))
+
+                    var_si = max(ms_int - v_cell_err, 0.0)
+                    if var_si > 0:
+                        df_si_est = min(
+                            _satterthwaite_linear_combo_df(
+                                [(1.0, ms_int, df_int)] + cell_err_terms,
+                                fallback_df=df_int,
+                            ),
+                            df_int,
+                        )
+                    else:
+                        df_si_est = df_int
+
                     site_by_item_vc = VarianceComponent(
                         sd=float(math.sqrt(var_si)),
-                        df=df_int,
+                        df=float(max(df_si_est, 1.0)),
                         source="data",
-                        notes=f"Estimated from {mat.shape[0]} shared items across {mat.shape[1]} sites",
+                        notes=f"Estimated from {n_i_sh} shared items across {n_s_sh} sites",
                     )
                     all_notes.append(
-                        f"Estimated site×item interaction SD from {mat.shape[0]} shared items (df={df_int:.0f})."
+                        f"Estimated site×item interaction SD from {n_i_sh} shared items (df={df_si_est:.1f})."
                     )
 
-        if item_components:
+                    # Exact multi-site across-item variance without double-counting sigma_si^2:
+                    #   E[MS_item_multi] = S * sigma_item^2 + sigma_si^2 + v_cell_err = S * sigma_item^2 + E[MS_int]
+                    df_item_sh = float(n_i_sh - 1)
+                    ms_item_multi = float(n_s_sh) * float(np.sum((row_means[:, 0] - grand) ** 2)) / df_item_sh
+                    var_item_multi = max((ms_item_multi - ms_int) / float(n_s_sh), 0.0)
+                    if var_item_multi > 0:
+                        df_item_multi = min(
+                            _satterthwaite_linear_combo_df(
+                                [(1.0, ms_item_multi, df_item_sh), (-1.0, ms_int, df_int)],
+                                fallback_df=df_item_sh,
+                            ),
+                            df_item_sh,
+                        )
+                    else:
+                        df_item_multi = df_item_sh
+                    multi_site_item_vc = VarianceComponent(
+                        sd=float(math.sqrt(var_item_multi)),
+                        df=float(max(df_item_multi, 1.0)),
+                        source="data",
+                        notes=f"Across-item SD from {n_i_sh} shared items across {n_s_sh} sites (net of site×item)",
+                    )
+
+        if multi_site_item_vc is not None:
+            pooled_item_vc = multi_site_item_vc
+        elif item_components:
             pooled_item_vc = pool_variance_components(item_components, source_label="data")
-            # INVARIANT (avoid df double-counting): When multiple sites measure the SAME lots,
-            # summing per-site item dfs would falsely multiply the effective lot count by n_sites.
             # Cap df at (unique lots - 1) to stay statistically honest for Assurance Power.
             n_unique_items = float(work[item_col].nunique(dropna=True))
             pooled_item_vc.df = min(pooled_item_vc.df, max(n_unique_items - 1.0, 1.0))
         else:
-            item_sd_all, item_df_all, _, _ = _one_way_random_effects_anova(y_centered, items_all)
+            item_sd_all, item_df_all, _, _, _ = _one_way_random_effects_anova(y_centered, items_all)
             pooled_item_vc = VarianceComponent(
                 sd=item_sd_all,
                 df=item_df_all,

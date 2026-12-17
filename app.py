@@ -424,7 +424,8 @@ def _configure_site_uncertainty(
     )
 
     if mode.startswith("Copy from") and ref_site is not None:
-        inflation = st.slider(
+        cp1, cp2 = st.columns([1.4, 1.0])
+        inflation = cp1.slider(
             f"Conservative SD Inflation Factor for {site_name}",
             min_value=0.5,
             max_value=2.0,
@@ -433,22 +434,39 @@ def _configure_site_uncertainty(
             key=f"site_infl_{site_index}",
             help="Multiply reference site SDs by this factor (e.g., 1.10 = assume 10% higher variability at receiving site).",
         )
+        rec_rel_df = float(
+            cp2.number_input(
+                "Receiving Site Prior Certainty (df)",
+                min_value=2.0,
+                max_value=1000.0,
+                value=8.0,
+                step=1.0,
+                key=f"site_copy_df_{site_index}",
+                help=(
+                    "Epistemic certainty about how closely this unmeasured receiving site matches "
+                    "the inflated reference SD (keeps Assurance Power honest even if Site A has huge historical df). "
+                    "Set >= 1000 to assume exact fixed ratio to Site A."
+                ),
+            )
+        )
         return SiteUncertainty(
             site_name=site_name,
             mean=ref_site.mean,
             run_sd=VarianceComponent(
                 sd=ref_site.run_sd.sd * inflation,
-                df=ref_site.run_sd.df,
+                df=rec_rel_df,
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             rep_sd=VarianceComponent(
                 sd=ref_site.rep_sd.sd * inflation,
-                df=ref_site.rep_sd.df,
+                df=rec_rel_df,
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             source="copied",
+            copied_from_site=ref_site.site_name,
+            copied_inflation=float(inflation),
         )
 
     data_site_obj: SiteUncertainty | None = None
@@ -494,6 +512,7 @@ def _configure_site_uncertainty(
         key=f"site_mean_{site_index}",
     )
 
+    manual_ip_df_override = None
     if input_style.startswith("Split"):
         run_in = c1.number_input(
             f"Between-Run {sd_unit_label}",
@@ -576,18 +595,23 @@ def _configure_site_uncertainty(
         )
         ip_analysis = _sd_input_value_to_analysis_scale(ip_in, scale)
         frac = run_var_pct / 100.0
+        # Partition total IP df proportionally across run and rep variance shares so
+        # Welch-Satterthwaite on the split components preserves total IP df (never doubling it).
+        run_df_part = max(float(ip_df) * frac, 1.0) if frac > 0.0 else 1.0
+        rep_df_part = max(float(ip_df) * (1.0 - frac), 1.0) if frac < 1.0 else 1.0
         manual_run_vc = VarianceComponent(
             sd=ip_analysis * math.sqrt(frac),
-            df=float(ip_df),
+            df=run_df_part,
             source="manual",
             notes=f"Derived from IP ({run_var_pct}% run share)",
         )
         manual_rep_vc = VarianceComponent(
             sd=ip_analysis * math.sqrt(1.0 - frac),
-            df=float(ip_df),
+            df=rep_df_part,
             source="manual",
             notes=f"Derived from IP ({100 - run_var_pct}% rep share)",
         )
+        manual_ip_df_override: float | None = float(ip_df)
 
     if mode == "Mix: Pool Uploaded Data + Manual" and data_site_obj is not None:
         pooled_run = pool_variance_components([data_site_obj.run_sd, manual_run_vc], source_label="pooled")
@@ -611,6 +635,7 @@ def _configure_site_uncertainty(
         run_sd=manual_run_vc,
         rep_sd=manual_rep_vc,
         source="manual",
+        ip_df_override=manual_ip_df_override,
     )
 
 
@@ -1739,7 +1764,7 @@ def main() -> None:
                                 "item_id": (
                                     eval_raw_df[col_item]
                                     if col_item != none_opt
-                                    else [f"Item-{i + 1}" for i in range(len(eval_raw_df))]
+                                    else "Item-01"
                                 ),
                                 "run_id": (
                                     eval_raw_df[col_run] if col_run != none_opt else "Run-01"
@@ -1862,7 +1887,16 @@ def main() -> None:
 
                 # KPI Row
                 k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Mean Equivalence", "PASS" if eval_res.passed_mean_all else "FAIL")
+                joint_rp_val = eval_res.diagnostics.get("joint_rope_prob")
+                if joint_rp_val is not None:
+                    k1.metric(
+                        "Mean Equivalence",
+                        "PASS" if eval_res.passed_mean_all else "FAIL",
+                        delta=f"Joint P(all ∈ ROPE) = {float(joint_rp_val):.1%}",
+                        delta_color="off",
+                    )
+                else:
+                    k1.metric("Mean Equivalence", "PASS" if eval_res.passed_mean_all else "FAIL")
                 if eval_res.passed_precision_all is not None:
                     k2.metric("Precision Check", "PASS" if eval_res.passed_precision_all else "FAIL")
                 else:
@@ -1979,8 +2013,9 @@ def main() -> None:
                         st.divider()
                         st.markdown("#### Prior Sensitivity Check")
                         st.caption(
-                            "Re-evaluates the exact same dataset under Baseline, Wider/Diffuse (2.5× τ, 5× SD scale), "
-                            "and Tighter/Skeptical (0.5× τ, 1.5× SD scale) priors to confirm conclusions are data-driven."
+                            "Re-evaluates the exact same dataset under Baseline, Wider / Skeptical for Equivalence "
+                            "(2.5× τ, 2.5× SD scale — less shrinkage toward 0, conservative stress test), and "
+                            "Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.7× SD scale) priors to confirm conclusions are data-driven."
                         )
                         if (
                             eval_raw_df is not None

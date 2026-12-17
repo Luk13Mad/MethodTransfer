@@ -93,6 +93,7 @@ def _fit_two_way_reml_lmm(
     site_rec: str,
     pairing: str,
     pooled_residual_variance: bool = False,
+    planned_run_sds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Fit exact REML Linear Mixed Model for a 2-way transfer with Satterthwaite df.
 
@@ -120,13 +121,16 @@ def _fit_two_way_reml_lmm(
     n_runs_ref = df.loc[df["site"] == site_ref, "run_id"].nunique()
     n_runs_rec = df.loc[df["site"] == site_rec, "run_id"].nunique()
 
+    n_ref_rows = int((df["site"] == site_ref).sum())
+    n_rec_rows = int((df["site"] == site_rec).sum())
+
     if (
         pairing == "paired"
         and len(shared_items) == len(all_items)
         and len(shared_items) >= 2
         and (counts_per_si == 1).all()
-        and n_runs_ref <= 1
-        and n_runs_rec <= 1
+        and (n_runs_ref <= 1 or n_runs_ref == n_ref_rows)
+        and (n_runs_rec <= 1 or n_runs_rec == n_rec_rows)
     ):
         piv = df.pivot(index="item_id", columns="site", values="_y").loc[shared_items]
         diffs = (piv[site_rec] - piv[site_ref]).to_numpy(dtype=float)
@@ -146,6 +150,15 @@ def _fit_two_way_reml_lmm(
         resid = y - fitted
         sd_item = float(np.std(item_means.to_numpy(), ddof=1)) if len(shared_items) > 1 else 0.0
         sd_rep = sd_diff / math.sqrt(2.0)
+        paired_notes = ["Exact paired t-test reduction (1 observation per item per site)."]
+        if planned_run_sds:
+            for s_name, n_r_s in [(site_ref, n_runs_ref), (site_rec, n_runs_rec)]:
+                if n_r_s == 1 and planned_run_sds.get(s_name, 0.0) > 0:
+                    paired_notes.append(
+                        f"CRITICAL ({s_name}): Planned Between-Run SD > 0 but only 1 distinct run_id was "
+                        "observed. Any single-run shift is confounded with fixed site bias (not residual error), "
+                        "so standalone frequentist TOST cannot control Type I error."
+                    )
         return {
             "estimate": est,
             "se": se,
@@ -164,7 +177,7 @@ def _fit_two_way_reml_lmm(
             "fitted": fitted,
             "residuals": resid,
             "reml_converged": True,
-            "model_notes": ["Exact paired t-test reduction (1 observation per item per site)."],
+            "model_notes": paired_notes,
         }
 
     # Determine identifiable random-effect covariance basis matrices G_k = Z_k Z_k^T
@@ -200,9 +213,17 @@ def _fit_two_way_reml_lmm(
             comp_names.append(f"run_var_{s_tag}")
             basis_mats.append(z_run_full @ z_run_full.T)
         elif n_runs_s == 1:
-            model_notes.append(
-                f"{s_name} has only 1 distinct run_id; between-run variance is confounded with residual."
-            )
+            if planned_run_sds and planned_run_sds.get(s_name, 0.0) > 0:
+                model_notes.append(
+                    f"CRITICAL ({s_name}): Planned Between-Run SD > 0, but only 1 distinct run_id was observed. "
+                    "A single run's shift is confounded with fixed site bias (NOT within-site residual noise); "
+                    "standalone frequentist TOST cannot control Type I error without >= 2 runs."
+                )
+            else:
+                model_notes.append(
+                    f"{s_name} has only 1 distinct run_id; any unmodeled between-run shift is confounded "
+                    "with fixed site bias rather than residual error."
+                )
 
     # 4. Within-run / residual variance (pooled homoscedastic OR per-site heteroscedastic)
     if pooled_residual_variance:
@@ -304,6 +325,16 @@ def _fit_two_way_reml_lmm(
         for i in range(k_total)
         if (i in resid_indices or theta_hat[i] > y_var_scale * 1e-7)
     ]
+    boundary_zero_names = [
+        comp_names[i]
+        for i in range(k_total)
+        if i not in resid_indices and theta_hat[i] <= y_var_scale * 1e-7
+    ]
+    if boundary_zero_names:
+        model_notes.append(
+            f"REML boundary estimate (= 0) for: {', '.join(boundary_zero_names)}. "
+            "Satterthwaite df reflects interior active components."
+        )
     P = V_inv - V_inv @ X @ cov_beta @ X.T @ V_inv
     v_inv_x_cov_c = V_inv @ X @ cov_beta @ c_vec  # N-vector
 
@@ -321,6 +352,7 @@ def _fit_two_way_reml_lmm(
             I_reml[b, a] = val
 
     max_possible_df = float(max(n - 2, 1))
+    cov_theta: np.ndarray | None = None
     try:
         cov_theta = np.linalg.pinv(I_reml, rcond=1e-8)
         denom_satt = float(grad_c @ cov_theta @ grad_c)
@@ -358,23 +390,57 @@ def _fit_two_way_reml_lmm(
     ip_var_ref = v_run_ref + v_rep_ref
     ip_var_rec = v_run_rec + v_rep_rec
 
-    # Per-site IP Satterthwaite df via data_ingestion ANOVA (robust for precision F-test!)
+    # Per-site IP Satterthwaite df on the analysis scale (`_y`):
+    # 1. Exact REML Fisher-information Satterthwaite df for v_IP,s = v_run,s + v_rep,s
+    #    using cov_theta = pinv(I_reml) (naturally respects pooled_residual_variance).
+    # 2. Cross-checked against independent-MS ANOVA df on `_y` when run_var hits the 0 boundary
+    #    so a boundary-dropped run component never overstates precision F-test df.
+    active_name_to_pos = {comp_names[idx]: pos for pos, idx in enumerate(active_idx)}
     site_ip_dfs: dict[str, float] = {}
-    for s_name in (site_ref, site_rec):
+    for s_tag, s_name, ip_var_s in [
+        ("ref", site_ref, ip_var_ref),
+        ("rec", site_rec, ip_var_rec),
+    ]:
         sub_s = df.loc[df["site"] == s_name]
+        rep_key = "rep_var_pooled" if pooled_residual_variance else f"rep_var_{s_tag}"
+        run_key = f"run_var_{s_tag}"
+
+        df_reml_ip: float | None = None
+        if cov_theta is not None and ip_var_s > 0:
+            e_ip = np.zeros(k_act, dtype=float)
+            if rep_key in active_name_to_pos:
+                e_ip[active_name_to_pos[rep_key]] = 1.0
+            if run_key in active_name_to_pos:
+                e_ip[active_name_to_pos[run_key]] = 1.0
+            var_ip_est = float(e_ip @ cov_theta @ e_ip)
+            if var_ip_est > 1e-18:
+                df_reml_ip = float(np.clip((2.0 * (ip_var_s ** 2)) / var_ip_est, 1.0, max_possible_df))
+
+        # Independent-MS ANOVA df strictly on analysis-scale `_y` (NOT raw observed_value)
         try:
             est_s = estimate_uncertainty_from_dataframe(
                 df=sub_s,
-                val_col="observed_value",
-                scale="absolute",  # df is invariant; use _y directly via observed_value if needed
+                val_col="_y",
+                scale="absolute",
                 site_col="site",
                 item_col="item_id" if sub_s["item_id"].nunique() >= 2 else None,
                 run_col="run_id" if sub_s["run_id"].nunique() >= 2 else None,
                 default_site_name=s_name,
             )
-            site_ip_dfs[s_name] = float(max(est_s.sites[s_name].intermediate_precision_df, 1.0))
+            df_anova_ip = float(max(est_s.sites[s_name].intermediate_precision_df, 1.0))
         except Exception:
-            site_ip_dfs[s_name] = float(max(len(sub_s) - 1, 1))
+            df_anova_ip = float(max(len(sub_s) - 1, 1))
+
+        run_was_in_model = run_key in comp_names
+        run_is_active = run_key in active_name_to_pos
+        if df_reml_ip is not None:
+            if run_was_in_model and not run_is_active and not pooled_residual_variance:
+                # Run component hit 0 boundary: guard against inflated residual-only df
+                site_ip_dfs[s_name] = float(min(df_reml_ip, df_anova_ip))
+            else:
+                site_ip_dfs[s_name] = df_reml_ip
+        else:
+            site_ip_dfs[s_name] = df_anova_ip
 
     return {
         "estimate": est,
@@ -472,12 +538,17 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
         site_ref, site_rec = site_names[0], site_names[1]
         df, warnings = _clean_evaluation_df(plan, data, site_names)
 
+        planned_run_sds = {
+            site_ref: plan.sites[site_ref].run_sd.sd,
+            site_rec: plan.sites[site_rec].run_sd.sd,
+        }
         fit = _fit_two_way_reml_lmm(
             df=df,
             site_ref=site_ref,
             site_rec=site_rec,
             pairing=plan.design.pairing,
             pooled_residual_variance=self.pooled_residual_variance,
+            planned_run_sds=planned_run_sds,
         )
         warnings.extend(fit["model_notes"])
         if self.pooled_residual_variance and plan.criteria.include_precision_check:

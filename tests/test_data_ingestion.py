@@ -93,3 +93,81 @@ def test_wide_to_long_and_relative_scale_rejects_nonpositive():
     bad_df = pd.DataFrame({"val": [10.0, 0.0, 12.0]})
     with pytest.raises(ValueError, match="strictly > 0"):
         estimate_uncertainty_from_dataframe(bad_df, val_col="val", scale="relative_log")
+
+
+def test_unbiased_nested_crossed_and_multisite_variance_recovery():
+    """Verify Henderson III crossed ANOVA, two-stage nested ANOVA, and multi-site SI/Item estimators."""
+    rng = np.random.default_rng(2026)
+
+    # 1. Nested single-site I=6, R=2, K=2, true var = 1.0 each (previously biased to 0.362 / 1.396)
+    run_vars, rep_vars, item_vars = [], [], []
+    for _ in range(300):
+        I, R, K = 6, 2, 2
+        y = 100.0 + rng.normal(0, 1.0, (I, 1, 1)) + rng.normal(0, 1.0, (I, R, 1)) + rng.normal(0, 1.0, (I, R, K))
+        rows = [
+            {"lot": f"L{i}", "run": f"L{i}_R{r}", "val": y[i, r, k]}
+            for i in range(I)
+            for r in range(R)
+            for k in range(K)
+        ]
+        res = estimate_uncertainty_from_dataframe(pd.DataFrame(rows), val_col="val", item_col="lot", run_col="run")
+        sa = res.sites["Site A"]
+        run_vars.append(sa.run_sd.sd ** 2)
+        rep_vars.append(sa.rep_sd.sd ** 2)
+        item_vars.append(res.shared.item_sd.sd ** 2)
+    assert 0.80 < float(np.mean(run_vars)) < 1.30
+    assert 0.85 < float(np.mean(rep_vars)) < 1.15
+    assert 0.75 < float(np.mean(item_vars)) < 1.35
+
+    # 2. Crossed single-site I=5, R=4, K=2 with large run_sd=2.0, item_sd=1.0, rep_sd=0.5
+    item_vars_c = []
+    for _ in range(300):
+        I, R, K = 5, 4, 2
+        y = 100.0 + rng.normal(0, 1.0, (I, 1, 1)) + rng.normal(0, 2.0, (1, R, 1)) + rng.normal(0, 0.5, (I, R, K))
+        rows = [
+            {"lot": f"L{i}", "run": f"R{r}", "val": y[i, r, k]}
+            for i in range(I)
+            for r in range(R)
+            for k in range(K)
+        ]
+        res = estimate_uncertainty_from_dataframe(pd.DataFrame(rows), val_col="val", item_col="lot", run_col="run")
+        item_vars_c.append(res.shared.item_sd.sd ** 2)
+    assert 0.80 < float(np.mean(item_vars_c)) < 1.25
+
+    # 3. Multi-site nested pilot with true si=0, run=1.5 -> must NOT manufacture phantom SI
+    #    and multi-site shared items with true item=1.0, si=1.0 -> must NOT double-count SI into item_var
+    si_nested, item_ms = [], []
+    for _ in range(150):
+        S, I, R, K = 3, 5, 2, 3
+        u = rng.normal(0, 1.0, (1, I, 1, 1))
+        v = rng.normal(0, 1.5, (S, I, R, 1))
+        e = rng.normal(0, 0.5, (S, I, R, K))
+        y1 = 100.0 + u + v + e
+        rows1 = [
+            {"site": f"S{s}", "lot": f"L{i}", "run": f"S{s}_L{i}_R{r}", "val": y1[s, i, r, k]}
+            for s in range(S)
+            for i in range(I)
+            for r in range(R)
+            for k in range(K)
+        ]
+        r1 = estimate_uncertainty_from_dataframe(
+            pd.DataFrame(rows1), val_col="val", site_col="site", item_col="lot", run_col="run"
+        )
+        si_nested.append(r1.shared.site_by_item_sd.sd ** 2)
+
+        w = rng.normal(0, 1.0, (S, I, 1, 1))
+        y2 = 100.0 + u + w + rng.normal(0, 0.2, (S, I, 1, K))
+        rows2 = [
+            {"site": f"S{s}", "lot": f"L{i}", "val": y2[s, i, 0, k]}
+            for s in range(S)
+            for i in range(I)
+            for k in range(K)
+        ]
+        r2 = estimate_uncertainty_from_dataframe(
+            pd.DataFrame(rows2), val_col="val", site_col="site", item_col="lot"
+        )
+        item_ms.append(r2.shared.item_sd.sd ** 2)
+    # Positive-part truncation of zero-mean noise has median == 0 and small positive mean (vs old 0.934 phantom SI!)
+    assert float(np.median(si_nested)) < 0.10
+    assert float(np.mean(si_nested)) < 0.45
+    assert 0.70 < float(np.mean(item_ms)) < 1.35
