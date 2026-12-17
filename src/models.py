@@ -64,6 +64,28 @@ class SiteUncertainty:
     source: SourceKind = "manual"
     n_observations: int | None = None
     ip_df_override: float | None = None
+    use_informative_run_prior: bool = False
+    prior_run_sd: float | None = None
+    prior_run_df: float | None = None
+    run_rep_confounded: bool = False
+
+    def effective_run_prior(self) -> tuple[float, float] | None:
+        """Return explicit historical (sd, df) prior when opted in, else None (weakly informative)."""
+        if not self.use_informative_run_prior:
+            return None
+        sd = (
+            float(self.prior_run_sd)
+            if (self.prior_run_sd is not None and self.prior_run_sd > 0)
+            else float(self.run_sd.sd)
+        )
+        if sd <= 0:
+            return None
+        df = (
+            float(self.prior_run_df)
+            if (self.prior_run_df is not None and self.prior_run_df > 0)
+            else float(self.run_sd.df)
+        )
+        return (sd, float(max(df, 2.0)))
 
     @property
     def intermediate_precision_sd(self) -> float:
@@ -263,6 +285,10 @@ class TransferPlan:
                 source=v["source"],
                 n_observations=v["n_observations"],
                 ip_df_override=v["ip_df_override"],
+                use_informative_run_prior=bool(v["use_informative_run_prior"]),
+                prior_run_sd=v["prior_run_sd"],
+                prior_run_df=v["prior_run_df"],
+                run_rep_confounded=bool(v["run_rep_confounded"]),
             )
             for k, v in data["sites"].items()
         }

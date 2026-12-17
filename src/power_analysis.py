@@ -601,10 +601,14 @@ def compute_mls_precision_test(
     passed_prec = bool(sd_ratio_ucb < max_sd_ratio)
 
     r_sq_max = max_sd_ratio ** 2
-    min_df_b = min(float(max(df_j, 1.0)) for _, df_j in den_terms)
-    min_df_a = min(float(max(df_i, 1.0)) for _, df_i in num_terms)
-    alpha_cap = 0.25 if min_df_b < 2.0 else 0.49
-    beta_cap = 0.25 if min_df_a < 2.0 else 0.49
+    max_alpha_pos = min(
+        1.0 - float(stats.chi2.cdf(max(df_j, 1.0), max(df_j, 1.0))) for _, df_j in den_terms
+    )
+    max_beta_pos = min(
+        1.0 - float(stats.chi2.cdf(max(df_i, 1.0), max(df_i, 1.0))) for _, df_i in num_terms
+    )
+    alpha_cap = max(min(0.49, 0.95 * max_alpha_pos), 1e-6)
+    beta_cap = max(min(0.49, 0.95 * max_beta_pos), 1e-6)
 
     if float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, alpha_cap)) < r_sq_max:
         if float(compute_mls_variance_ratio_ucb_sq(num_terms, den_terms, 1e-12)) <= r_sq_max:
@@ -740,8 +744,11 @@ def _simulate_two_way_reml_and_mls(
             # from the I-1 item contrasts vs within-cell ms_rep (collapsing to pooled df if MS_si <= within).
             within_nested_rep = (ms_rep[0] + ms_rep[1]) / float(nk)
             active_nested_run = ms_si > within_nested_rep
-            df_pool_nested = df_si + 2.0 * df_rep
-            v_pool_nested = (df_si * ms_si + df_rep * (ms_rep[0] + ms_rep[1]) / float(nk)) / df_pool_nested
+            df_rep_pair = ((ms_rep[0] + ms_rep[1]) ** 2) / np.maximum(
+                (ms_rep[0] ** 2 + ms_rep[1] ** 2) / df_rep, 1e-30
+            )
+            df_pool_nested = df_si + df_rep_pair
+            v_pool_nested = (df_si * ms_si + df_rep_pair * within_nested_rep) / df_pool_nested
             v_hat_tot = np.where(active_nested_run, ms_si / float(ni), v_pool_nested / float(ni))
             df_hat = np.where(active_nested_run, df_si, df_pool_nested)
         else:
@@ -891,6 +898,13 @@ def analyze_two_way_power(
         )
 
     se_cond, df_cond, notes = compute_pairwise_se_and_df(site_a, site_b, shared, design)
+    for su in (site_a, site_b):
+        if su.run_rep_confounded and su.run_sd.sd == 0.0:
+            notes.append(
+                f"Warning ({su.site_name}): Historical nested data had K=1 replicate per item-run "
+                "(between-run and repeatability variance confounded into IP with run_sd=0). "
+                "Assign a conservative Between-Run share before finalizing your DoE."
+            )
 
     # Hard unidentifiability guard 1: single shared item (I=1) with Site×Item SD > 0
     if design.n_items == 1 and shared.site_by_item_sd.sd > 0.0:
@@ -1060,7 +1074,7 @@ def _simulate_three_way_bayesian_lmm_trials(
     bias_c: float,
     n_sims: int,
     seed: int,
-) -> tuple[float, dict[str, float], float | None, float]:
+) -> tuple[float, dict[str, float], float | None, float, float]:
     """Vectorized sufficient-statistic Bayesian SNIS simulation matching Tab 4 PyMC 1-to-1."""
     rng = np.random.default_rng(seed)
     site_a, site_b, site_c = sites_list[0], sites_list[1], sites_list[2]
@@ -1079,6 +1093,7 @@ def _simulate_three_way_bayesian_lmm_trials(
     nested_r1_k1 = nested_r1 and (nk == 1)
     has_si_re = (ni >= 2) and (nr * nk >= 2) and (not nested_r1)
     df_run, df_rep, m_run = _site_residual_and_run_df(design)
+    single_obs_per_run = (df_rep == 0) and (df_run > 0)
 
     # Bias prior covariance/precision on (delta_BA, delta_CA)
     if criteria.three_way_mode == "all_pairwise":
@@ -1089,9 +1104,12 @@ def _simulate_three_way_bayesian_lmm_trials(
         p0 = (1.0 / (tau ** 2)) * np.eye(2, dtype=float)
 
     s_run_true = [s.run_sd.sd for s in sites_list]
-    nu_run_prior = [max(float(s.run_sd.df), 2.0) for s in sites_list]
     s_rep_true = [s.rep_sd.sd for s in sites_list]
     s_si_true = shared.site_by_item_sd.sd
+
+    opt_in_priors = [s.effective_run_prior() for s in sites_list]
+    prior_run_sd = [p[0] if p is not None else 0.0 for p in opt_in_priors]
+    nu_run_prior = [p[1] if p is not None else 10.0 for p in opt_in_priors]
 
     # True sampling covariance of (delta_hat_BA, delta_hat_CA) and orthogonal sufficient stats
     if design.run_structure == "crossed":
@@ -1141,18 +1159,28 @@ def _simulate_three_way_bayesian_lmm_trials(
         z_cell = rng.normal(size=(n_sims, ni - 1, 2)) @ l_cell.T
         w_si = np.einsum("mik,mil->mkl", z_cell, z_cell)
 
-    has_run_in_mod = (df_run > 0) or (nested_r1 and not nested_r1_k1)
-    use_hist_run = [(s_run_true[s] > 0.0) and (not nested_r1_k1) for s in range(3)]
+    has_run_in_mod = ((df_run > 0) and (not single_obs_per_run)) or (nested_r1 and not nested_r1_k1)
+    use_hist_run = [
+        (opt_in_priors[s] is not None) and (not nested_r1_k1) and (not single_obs_per_run)
+        for s in range(3)
+    ]
+    exp_run_df_for_prec = float(max(df_run, float(ni - 1) if nested_r1 else 1.0))
+    prior_dominated_rec_prec = any(
+        use_hist_run[s] and (nu_run_prior[s] > exp_run_df_for_prec) for s in (1, 2)
+    )
     prec_identifiable_3way = not (
-        design.run_structure == "crossed" and nr == 1 and any(sr > 0.0 for sr in s_run_true)
+        (design.run_structure == "crossed" and nr == 1 and any(sr > 0.0 for sr in s_run_true))
+        or (nested_r1 and (any(sr > 0.0 for sr in s_run_true) or s_si_true > 0.0))
+        or prior_dominated_rec_prec
     )
 
-    q_draws = 192
+    q_draws = 384
     batch_size = 250
     pass_ba = np.zeros(n_sims, dtype=bool)
     pass_ca = np.zeros(n_sims, dtype=bool)
     pass_cb = np.zeros(n_sims, dtype=bool)
     pass_prec = np.zeros(n_sims, dtype=bool)
+    ess_all = np.zeros(n_sims, dtype=float)
 
     def _sample_hst(nu: float, sc: float | np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
         chi = rng.chisquare(nu, size=shape)
@@ -1168,7 +1196,7 @@ def _simulate_three_way_bayesian_lmm_trials(
     thresh = criteria.rope_prob_threshold
     prec_thresh = 1.0 - criteria.precision_alpha
     r_max = criteria.max_sd_ratio
-    var_floor = 1e-12 * (margin_hw ** 2)
+    var_floor = 1e-18
 
     for start in range(0, n_sims, batch_size):
         end = min(start + batch_size, n_sims)
@@ -1181,11 +1209,13 @@ def _simulate_three_way_bayesian_lmm_trials(
         v_rep_prop = np.zeros((bs, q_draws, 3), dtype=float)
         log_q_rep = np.zeros((bs, q_draws, 3), dtype=float)
         for s in range(3):
-            if df_rep > 0:
-                a1 = max(0.45 * df_rep, 1.2)
-                b1 = np.maximum(0.45 * sr_b[:, s], 1e-8 * (margin_hw ** 2))
+            if df_rep > 0 or single_obs_per_run:
+                ss_eff = sr_b[:, s] if df_rep > 0 else sn_b[:, s]
+                df_eff = df_rep if df_rep > 0 else df_run
+                a1 = max(0.45 * df_eff, 1.2)
+                b1 = np.maximum(0.45 * ss_eff, 1e-18)
                 a2 = 1.5
-                b2 = np.maximum(0.5 * (sr_b[:, s] / max(df_rep, 1.0)), 1e-8 * (margin_hw ** 2))
+                b2 = np.maximum(0.5 * (ss_eff / max(df_eff, 1.0)), 1e-18)
                 mf = rng.uniform(size=(bs, q_draws)) < 0.95
                 vs = np.where(
                     mf,
@@ -1200,16 +1230,16 @@ def _simulate_three_way_bayesian_lmm_trials(
                 df_w = max(ni - 1, 1)
                 avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
                 a1 = max(0.45 * df_w, 1.2)
-                b1 = np.maximum(a1 * avg_w, 1e-8 * (margin_hw ** 2))
+                b1 = np.maximum(a1 * avg_w, 1e-18)
                 mf = rng.uniform(size=(bs, q_draws)) < 0.92
-                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-9)
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-12)
                 vs = np.where(mf, _sample_invgamma(a1, b1[:, None], (bs, q_draws)), sd_p ** 2)
                 vs = np.maximum(vs, var_floor)
                 lp1 = math.log(0.92) + _invgamma_logpdf(vs, a1, b1[:, None])
                 lp2 = math.log(0.08) + _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
                 lqs = np.logaddexp(lp1, lp2)
             else:
-                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-9)
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-12)
                 vs = np.maximum(sd_p ** 2, var_floor)
                 lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
             v_rep_prop[:, :, s] = vs
@@ -1221,78 +1251,118 @@ def _simulate_three_way_bayesian_lmm_trials(
             if has_run_in_mod:
                 if df_run > 0:
                     rep_est = (sr_b[:, s] / df_rep) if df_rep > 0 else np.zeros(bs)
-                    v_run_est = np.maximum((sn_b[:, s] / df_run - rep_est) / m_run, 1e-4 * (margin_hw ** 2))
+                    v_run_est = np.maximum((sn_b[:, s] / df_run - rep_est) / m_run, 0.0)
                     if use_hist_run[s]:
                         au = 0.5 * (nu_run_prior[s] + 0.85 * df_run)
-                        bu = 0.5 * (nu_run_prior[s] * (s_run_true[s] ** 2) + 0.85 * df_run * v_run_est)
+                        bu = np.maximum(
+                            0.5 * (nu_run_prior[s] * (prior_run_sd[s] ** 2) + 0.85 * df_run * v_run_est),
+                            1e-18,
+                        )
+                        b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                         mf = rng.uniform(size=(bs, q_draws)) < 0.92
                         vs = np.where(
                             mf,
                             _sample_invgamma(au, bu[:, None], (bs, q_draws)),
-                            _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
                         )
                         vs = np.maximum(vs, var_floor)
                         lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
-                        lp2 = math.log(0.08) + _invgamma_logpdf(
-                            vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
-                        )
+                        lp2 = math.log(0.08) + _invgamma_logpdf(vs, 0.5 * nu_run_prior[s], b_prior)
                         lqs = np.logaddexp(lp1, lp2)
                     else:
-                        sc_r = np.minimum(
-                            np.maximum(np.sqrt(v_run_est + rep_est / m_run) * 1.5, 0.05 * margin_hw),
+                        sc_loc = np.minimum(
+                            np.maximum(1.2 * np.sqrt(v_run_est + rep_est / max(m_run, 1.0) + 1e-18), 1e-7),
                             within_prior_scale,
                         )
-                        sd_r = np.maximum(_sample_hst(4.0, sc_r[:, None], (bs, q_draws)), 1e-9)
+                        sc_wide = np.minimum(np.maximum(3.5 * sc_loc, 1e-6), within_prior_scale)
+                        u_mix = rng.uniform(size=(bs, q_draws))
+                        sc_pick = np.where(
+                            u_mix < 0.75,
+                            sc_loc[:, None],
+                            np.where(u_mix < 0.90, sc_wide[:, None], within_prior_scale),
+                        )
+                        sd_r = np.maximum(_sample_hst(4.0, sc_pick, (bs, q_draws)), 1e-12)
                         vs = np.maximum(sd_r ** 2, var_floor)
-                        lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, sc_r[:, None]) - np.log(2.0 * np.sqrt(vs))
+                        sv = np.sqrt(vs)
+                        lp1 = math.log(0.75) + _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - np.log(2.0 * sv)
+                        lp2 = math.log(0.15) + _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - np.log(2.0 * sv)
+                        lp3 = math.log(0.10) + _half_student_t_logpdf_sd(sv, 4.0, within_prior_scale) - np.log(2.0 * sv)
+                        lqs = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
                 else:
                     # Nested R=1, K>=2: run_var informed by w_si (df = ni-1) + prior
                     df_w = max(ni - 1, 1)
                     avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
-                    v_run_est = np.maximum(avg_w - (sr_b[:, s] / max(df_rep, 1.0)) / float(nk), 1e-4 * (margin_hw ** 2))
+                    rep_cell = (sr_b[:, s] / max(df_rep, 1.0)) / float(nk)
+                    v_run_est = np.maximum(avg_w - rep_cell, 0.0)
                     if use_hist_run[s]:
                         au = 0.5 * (nu_run_prior[s] + 0.85 * df_w)
-                        bu = 0.5 * (nu_run_prior[s] * (s_run_true[s] ** 2) + 0.85 * df_w * v_run_est)
+                        bu = np.maximum(
+                            0.5 * (nu_run_prior[s] * (prior_run_sd[s] ** 2) + 0.85 * df_w * v_run_est),
+                            1e-18,
+                        )
+                        b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                         mf = rng.uniform(size=(bs, q_draws)) < 0.92
                         vs = np.where(
                             mf,
                             _sample_invgamma(au, bu[:, None], (bs, q_draws)),
-                            _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
                         )
                         vs = np.maximum(vs, var_floor)
                         lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
-                        lp2 = math.log(0.08) + _invgamma_logpdf(
-                            vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
-                        )
+                        lp2 = math.log(0.08) + _invgamma_logpdf(vs, 0.5 * nu_run_prior[s], b_prior)
                         lqs = np.logaddexp(lp1, lp2)
                     else:
-                        sc_r = np.minimum(np.maximum(np.sqrt(v_run_est) * 1.5, 0.05 * margin_hw), within_prior_scale)
-                        sd_r = np.maximum(_sample_hst(4.0, sc_r[:, None], (bs, q_draws)), 1e-9)
+                        sc_loc = np.minimum(
+                            np.maximum(1.2 * np.sqrt(v_run_est + rep_cell + 1e-18), 1e-7),
+                            within_prior_scale,
+                        )
+                        sc_wide = np.minimum(np.maximum(3.5 * sc_loc, 1e-6), within_prior_scale)
+                        u_mix = rng.uniform(size=(bs, q_draws))
+                        sc_pick = np.where(
+                            u_mix < 0.75,
+                            sc_loc[:, None],
+                            np.where(u_mix < 0.90, sc_wide[:, None], within_prior_scale),
+                        )
+                        sd_r = np.maximum(_sample_hst(4.0, sc_pick, (bs, q_draws)), 1e-12)
                         vs = np.maximum(sd_r ** 2, var_floor)
-                        lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, sc_r[:, None]) - np.log(2.0 * np.sqrt(vs))
+                        sv = np.sqrt(vs)
+                        lp1 = math.log(0.75) + _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - np.log(2.0 * sv)
+                        lp2 = math.log(0.15) + _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - np.log(2.0 * sv)
+                        lp3 = math.log(0.10) + _half_student_t_logpdf_sd(sv, 4.0, within_prior_scale) - np.log(2.0 * sv)
+                        lqs = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
                 v_run_prop[:, :, s] = vs
                 log_q_run[:, :, s] = lqs
-            elif design.run_structure == "crossed" and nr == 1 and s_run_true[s] > 0.0:
+            elif design.run_structure == "crossed" and nr == 1 and opt_in_priors[s] is not None:
+                b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                 vs = np.maximum(
-                    _sample_invgamma(0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2), (bs, q_draws)),
+                    _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
                     var_floor,
                 )
                 v_run_prop[:, :, s] = vs
-                log_q_run[:, :, s] = _invgamma_logpdf(
-                    vs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
-                )
+                log_q_run[:, :, s] = _invgamma_logpdf(vs, 0.5 * nu_run_prior[s], b_prior)
 
         if has_si_re:
             df_w = float(ni - 1)
             avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
             rep_cell = (np.mean(sr_b, axis=1) / max(df_rep, 1.0)) / float(nr * nk) if df_rep > 0 else np.zeros(bs)
-            sc_si = np.minimum(
-                np.maximum(1.5 * np.sqrt(np.maximum(avg_w, rep_cell)), 0.08 * margin_hw),
+            sc_si_loc = np.minimum(
+                np.maximum(1.2 * np.sqrt(np.maximum(avg_w, rep_cell) + 1e-18), 1e-7),
                 within_prior_scale,
             )
-            sd_si = np.maximum(_sample_hst(4.0, sc_si[:, None], (bs, q_draws)), 1e-9)
+            sc_si_wide = np.minimum(np.maximum(3.5 * sc_si_loc, 1e-6), within_prior_scale)
+            u_mix_si = rng.uniform(size=(bs, q_draws))
+            sc_si_pick = np.where(
+                u_mix_si < 0.75,
+                sc_si_loc[:, None],
+                np.where(u_mix_si < 0.90, sc_si_wide[:, None], within_prior_scale),
+            )
+            sd_si = np.maximum(_sample_hst(4.0, sc_si_pick, (bs, q_draws)), 1e-12)
             v_si_prop = np.maximum(sd_si ** 2, var_floor)
-            log_q_si = _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 4.0, sc_si[:, None]) - np.log(2.0 * np.sqrt(v_si_prop))
+            sv_si = np.sqrt(v_si_prop)
+            lp1 = math.log(0.75) + _half_student_t_logpdf_sd(sv_si, 4.0, sc_si_loc[:, None]) - np.log(2.0 * sv_si)
+            lp2 = math.log(0.15) + _half_student_t_logpdf_sd(sv_si, 4.0, sc_si_wide[:, None]) - np.log(2.0 * sv_si)
+            lp3 = math.log(0.10) + _half_student_t_logpdf_sd(sv_si, 4.0, within_prior_scale) - np.log(2.0 * sv_si)
+            log_q_si = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
         else:
             v_si_prop = np.zeros((bs, q_draws), dtype=float)
             log_q_si = np.zeros((bs, q_draws), dtype=float)
@@ -1305,18 +1375,16 @@ def _simulate_three_way_bayesian_lmm_trials(
             if has_run_in_mod:
                 vrs = v_run_prop[:, :, s]
                 if use_hist_run[s]:
-                    log_target += _invgamma_logpdf(
-                        vrs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
-                    )
+                    b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
+                    log_target += _invgamma_logpdf(vrs, 0.5 * nu_run_prior[s], b_prior)
                 else:
                     log_target += _half_student_t_logpdf_sd(np.sqrt(vrs), 4.0, within_prior_scale) - np.log(
                         2.0 * np.sqrt(vrs)
                     )
-            elif design.run_structure == "crossed" and nr == 1 and s_run_true[s] > 0.0:
+            elif design.run_structure == "crossed" and nr == 1 and opt_in_priors[s] is not None:
                 vrs = v_run_prop[:, :, s]
-                log_target += _invgamma_logpdf(
-                    vrs, 0.5 * nu_run_prior[s], 0.5 * nu_run_prior[s] * (s_run_true[s] ** 2)
-                )
+                b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
+                log_target += _invgamma_logpdf(vrs, 0.5 * nu_run_prior[s], b_prior)
         if has_si_re:
             log_target += _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 4.0, within_prior_scale) - np.log(
                 2.0 * np.sqrt(v_si_prop)
@@ -1372,6 +1440,7 @@ def _simulate_three_way_bayesian_lmm_trials(
         lw -= np.max(lw, axis=1, keepdims=True)
         w = np.exp(lw)
         w /= np.sum(w, axis=1, keepdims=True)
+        ess_all[start:end] = 1.0 / np.maximum(np.sum(w ** 2, axis=1), 1e-30)
 
         # Conditional posterior (delta_BA, delta_CA) | delta_hat, theta
         det_sm = np.maximum(sm11 * sm22 - sm12 ** 2, 1e-36)
@@ -1419,13 +1488,14 @@ def _simulate_three_way_bayesian_lmm_trials(
         }
 
     mean_joint_power = float(np.mean(pass_mean))
+    med_ess = float(np.median(ess_all)) if len(ess_all) > 0 else 0.0
     if criteria.include_precision_check:
         if not prec_identifiable_3way:
-            return mean_joint_power, per_comp, 0.0, 0.0
+            return mean_joint_power, per_comp, 0.0, 0.0, med_ess
         prec_power = float(np.mean(pass_prec))
         overall_joint = float(np.mean(pass_mean & pass_prec))
-        return mean_joint_power, per_comp, prec_power, overall_joint
-    return mean_joint_power, per_comp, None, mean_joint_power
+        return mean_joint_power, per_comp, prec_power, overall_joint, med_ess
+    return mean_joint_power, per_comp, None, mean_joint_power, med_ess
 
 
 def analyze_three_way_power(
@@ -1473,14 +1543,78 @@ def analyze_three_way_power(
     se_cb, df_cb, notes_cb = compute_pairwise_se_and_df(site_b, site_c, shared, design)
 
     notes = list(dict.fromkeys(notes_ba + notes_ca + notes_cb))
-    single_run_with_var = design.run_structure == "crossed" and design.n_runs == 1 and any(
-        s.run_sd.sd > 0.0 for s in sites_list
-    )
-    if single_run_with_var:
+    for su in sites_list:
+        if su.run_rep_confounded and su.run_sd.sd == 0.0:
+            notes.append(
+                f"Warning ({su.site_name}): Historical nested data had K=1 replicate per item-run "
+                "(between-run and repeatability variance confounded into IP with run_sd=0). "
+                "Assign a conservative Between-Run share before finalizing your DoE."
+            )
+
+    se_map = {lbl_ba: se_ba, lbl_ca: se_ca}
+    df_map = {lbl_ba: df_ba, lbl_ca: df_ca}
+    zero_comps = {lbl_ba: 0.0, lbl_ca: 0.0}
+    zero_dfs = {lbl_ba: 0.0, lbl_ca: 0.0}
+    if criteria.three_way_mode == "all_pairwise":
+        se_map[lbl_cb] = se_cb
+        df_map[lbl_cb] = df_cb
+        zero_comps[lbl_cb] = 0.0
+        zero_dfs[lbl_cb] = 0.0
+
+    # Hard unidentifiability guard 1: single shared item (I=1) with Site×Item SD > 0
+    if design.n_items == 1 and shared.site_by_item_sd.sd > 0.0:
         notes.append(
-            "Single-run Bayesian mode: because n_runs = 1 confounds run drift with site bias, "
-            "both planning and Tab 4 PyMC inject the historical Between-Run SD prior (Student-t) "
-            "into the contrast posterior."
+            "Unidentifiable standalone 3-way Bayesian LMM: 1 shared item (I = 1) with Site×Item SD > 0 "
+            "confounds item-specific matrix bias with fixed site bias. Increase n_items >= 2."
+        )
+        return PowerResult(
+            design=design,
+            transfer_type="three_way",
+            conditional_power=0.0,
+            precision_power=0.0 if criteria.include_precision_check else None,
+            joint_power=0.0,
+            se_by_comparison=se_map,
+            df_by_comparison=zero_dfs,
+            power_by_comparison=zero_comps,
+            boundary_false_equiv_rate=None,
+            notes=notes,
+        )
+
+    # Hard unidentifiability guard 2: single run with Between-Run SD > 0 and no opted-in historical run prior
+    unid_single_run_sites = [
+        s.site_name
+        for s in sites_list
+        if _is_single_run_unidentifiable(design, s.run_sd.sd) and s.effective_run_prior() is None
+    ]
+    if unid_single_run_sites:
+        notes.append(
+            f"Unidentifiable standalone 3-way Bayesian LMM ({', '.join(unid_single_run_sites)}): "
+            "single run with Between-Run SD > 0 and no opted-in historical run prior confounds run drift "
+            "with site bias. Increase n_runs >= 2 (or opt into a validated historical run prior)."
+        )
+        return PowerResult(
+            design=design,
+            transfer_type="three_way",
+            conditional_power=0.0,
+            precision_power=0.0 if criteria.include_precision_check else None,
+            joint_power=0.0,
+            se_by_comparison=se_map,
+            df_by_comparison=zero_dfs,
+            power_by_comparison=zero_comps,
+            boundary_false_equiv_rate=None,
+            notes=notes,
+        )
+
+    single_run_with_opt_in_prior = (
+        design.run_structure == "crossed"
+        and design.n_runs == 1
+        and any(s.effective_run_prior() is not None for s in sites_list)
+    )
+    if single_run_with_opt_in_prior:
+        notes.append(
+            "Single-run Bayesian mode (opted-in historical prior): because n_runs = 1 confounds run drift "
+            "with site bias, both planning and Tab 4 PyMC inject the opted-in historical Between-Run SD prior "
+            "(Student-t) into the contrast posterior."
         )
         if criteria.include_precision_check:
             notes.append(
@@ -1489,13 +1623,36 @@ def analyze_three_way_power(
                 "cannot be certified (precision power = 0.0%; increase n_runs >= 2)."
             )
 
-    se_map = {lbl_ba: se_ba, lbl_ca: se_ca}
-    df_map = {lbl_ba: df_ba, lbl_ca: df_ca}
-    if criteria.three_way_mode == "all_pairwise":
-        se_map[lbl_cb] = se_cb
-        df_map[lbl_cb] = df_cb
+    nested_r1_unid_prec = (
+        design.run_structure == "nested"
+        and design.n_runs == 1
+        and design.n_items >= 2
+        and (any(s.run_sd.sd > 0.0 for s in sites_list) or shared.site_by_item_sd.sd > 0.0)
+    )
+    if criteria.include_precision_check and nested_r1_unid_prec:
+        notes.append(
+            "Precision comparability unidentifiable: nested n_runs = 1 assigns 1 run per item at each site, "
+            "confounding per-site Between-Run SD with Site×Item variance (precision power = 0.0%; increase n_runs >= 2)."
+        )
 
-    cond_mean_pwr, per_comp_out, prec_out, joint_out = _simulate_three_way_bayesian_lmm_trials(
+    _, _, m_run_prec = _site_residual_and_run_df(design)
+    df_run_prec = float(max(
+        (design.n_runs - 1) if design.run_structure == "crossed" else (design.n_items * (design.n_runs - 1)),
+        design.n_items - 1 if (design.run_structure == "nested" and design.n_runs == 1) else 1,
+    ))
+    _ = m_run_prec
+    prior_dom_sites = [
+        s.site_name
+        for s in (site_b, site_c)
+        if s.effective_run_prior() is not None and s.effective_run_prior()[1] > df_run_prec  # type: ignore[index]
+    ]
+    if criteria.include_precision_check and prior_dom_sites and not (single_run_with_opt_in_prior or nested_r1_unid_prec):
+        notes.append(
+            f"Precision comparability blocked ({', '.join(prior_dom_sites)}): opted-in historical run prior df "
+            f"exceeds experimental run df ({df_run_prec:.0f}); receiving-site precision cannot be certified by a prior."
+        )
+
+    cond_mean_pwr, per_comp_out, prec_out, joint_out, _ = _simulate_three_way_bayesian_lmm_trials(
         sites_list=sites_list,
         shared=shared,
         criteria=criteria,
@@ -1512,17 +1669,20 @@ def analyze_three_way_power(
     sym_bc = (
         math.isclose(site_b.run_sd.sd, site_c.run_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
         and math.isclose(site_b.rep_sd.sd, site_c.rep_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
+        and (site_b.effective_run_prior() == site_c.effective_run_prior())
     )
     if criteria.three_way_mode == "all_pairwise":
-        c_mid_u = min(max(0.5 * U_m, L_m), U_m)
-        c_mid_l = min(max(0.5 * L_m, L_m), U_m)
+        c_mid_u = 0.5 * (max(L_m, U_m + L_m) + U_m)
+        c_mid_l = 0.5 * (L_m + min(U_m, U_m + L_m))
+        b_cb_u = 0.5 * (max(L_m, L_m - U_m) + min(U_m, 0.0))
+        b_cb_l = 0.5 * (max(L_m, 0.0) + min(U_m, U_m - L_m))
         boundary_vertices: list[tuple[float, float]] = [
             (U_m, c_mid_u),
-            (0.5 * L_m, 0.5 * L_m + U_m),
+            (b_cb_u, b_cb_u + U_m),
         ]
         if not sym_margins:
             boundary_vertices.append((L_m, c_mid_l))
-            boundary_vertices.append((0.5 * U_m, 0.5 * U_m + L_m))
+            boundary_vertices.append((b_cb_l, b_cb_l + L_m))
         if not sym_bc:
             boundary_vertices.append((c_mid_u, U_m))
             if not sym_margins:
@@ -1539,7 +1699,7 @@ def analyze_three_way_power(
     n_bnd_sims = max(criteria.n_mc_sims // 2, 500)
     boundary_rate = 0.0
     for v_idx, (b_b, b_c) in enumerate(boundary_vertices):
-        rate_v, _, _, _ = _simulate_three_way_bayesian_lmm_trials(
+        rate_v, _, _, _, _ = _simulate_three_way_bayesian_lmm_trials(
             sites_list=sites_list,
             shared=shared,
             criteria=criteria,

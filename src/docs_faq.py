@@ -62,7 +62,7 @@ This is the single most common method transfer situation: the sending lab has mo
 Receiving labs typically experience slightly higher initial variability due to new operators, unfamiliar instruments, fresh column lots, or environmental differences. Planning at `1.00×` leaves zero buffer if Site B is even modestly noisier than Site A—and if you also enable the **Precision Comparability Check**, planning at `1.15×–1.20×` gives you a realistic view of whether your run count can actually pass the SD-ratio limit.
 
 **What to check next:**
-- If using **3-Way Bayesian LMM** with `Copy from Site A`, keep the receiving site's historical **Between-Run Prior df** modest (e.g., `df = 3–5`) unless you genuinely have independent receiving-site run history, so Site A's precision history doesn't overpower receiving-site data.
+- Because **Copy from Site A** defaults to **weakly informative priors** (`Half-t_4`), receiving-site transfer data drives the final qualification verdict rather than borrowing Site A's precision history.
 - Check the **Operating Characteristic Curve (Power vs. True Bias)**: verify that your design still retains reasonable power (e.g., $\\ge 75\\%$) even if the receiving site has a small realistic offset such as **20%–30% of $\\Delta$**, rather than only working at an idealized zero bias.
             """
         )
@@ -94,15 +94,12 @@ Start with **`50%` Between-Run Share** (a balanced split between run and repeata
         expanded=False,
     ):
         st.markdown(
-            """
+            r"""
 The `df` fields in **Tab 1** do **not** represent how many samples you plan to run in the transfer—they record how much historical evidence backs each estimate.
 
 **How `df` is used in each transfer mode:**
 - **Two-Way Frequentist TOST:** Evaluates planning power directly at your entered planning SDs (historical `df` is not injected as a Bayesian prior in standalone frequentist TOST).
-- **Three-Way Bayesian LMM:** Whenever `Between-Run SD > 0`, `Between-Run df` defines the strength of the informative historical $\\text{InverseGamma}(\\text{df}/2,\\, \\text{df}\\cdot s^2/2)$ prior on between-run variance $\\sigma_{\\text{run}, s}^2$ across **all** $R \\ge 1$.
-  - **Tiny feasibility / pilot study (e.g., 3–4 runs):** Use **`df = n_runs - 1`** (`2` or `3`).
-  - **Copied from Site A with no receiving-site history:** Use a modest prior weight such as **`df = 3` to `5`** so the receiving-site transfer runs can still update the posterior.
-  - **Established QC method with long control-chart history:** Use higher `df` (`15`–`30+`) only when that historical variance truly applies to the same site and instrumentation.
+- **Three-Way Bayesian LMM:** By default, all variance priors are weakly informative ($\text{Half-}t_4(0, \Delta)$), so planning SDs generate realistic trial variability without injecting overly optimistic priors into the evaluation posterior. Only if you explicitly opt into **Use Historical Between-Run SD as Informative Prior** for a validated site does `Prior Run df` weight an $\text{InverseGamma}(\text{df}/2,\, \text{df}\cdot s^2/2)$ prior (which should generally be reserved for Reference Site A).
             """
         )
 
@@ -119,7 +116,7 @@ Real labs rarely have unlimited material, instruments, or analyst time. Here is 
 - If `Between-Run SD = 0`, everything works smoothly.
 - If `Between-Run SD > 0`, a single run's calibration/day shift moves every sample at that site together and is **confounded with fixed site bias** (not within-site residual noise):
   - In **Two-Way Frequentist TOST**, standalone equivalence is **unidentifiable** (`Power = 0%`) because a single run cannot estimate or bound between-run drift; you must run `Runs >= 2` (or justify `Between-Run SD = 0`).
-  - In **Three-Way Bayesian LMM**, both Tab 2 Planning and Tab 4 PyMC explicitly inject your historical `Between-Run SD` prior as a `Student-t` shift so posterior intervals remain calibrated—but conclusions then rely directly on that historical prior rather than standalone run evidence.
+  - In **Three-Way Bayesian LMM**, standalone equivalence is likewise **blocked as unidentifiable** (`Power = 0%`) unless you explicitly opt into a validated historical `Between-Run SD` prior (`Student-t` shift)—and precision comparability remains unidentifiable without `Runs >= 2`.
 - *Lab workaround:* If you must finish in one calendar day, consider executing **2 independent calibrations, 2 instruments, or 2 analysts** on that day and logging them as `Run-01` and `Run-02` (`Runs = 2`).
 
 **Scenario B — "We only have 2 or 3 lots available to ship"**

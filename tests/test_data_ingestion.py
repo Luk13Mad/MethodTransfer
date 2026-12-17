@@ -178,3 +178,36 @@ def test_unbiased_nested_crossed_and_multisite_variance_recovery():
     assert float(np.median(si_nested)) < 0.10
     assert float(np.mean(si_nested)) < 0.45
     assert 0.70 < float(np.mean(item_ms)) < 1.35
+
+
+def test_nested_k1_confounded_flag_and_multisite_nested_si_df():
+    """Verify nested K=1 flags run_rep_confounded and multi-site nested SI uses orthogonal MS df."""
+    rng = np.random.default_rng(314)
+    # 1. Nested K=1 single site flags run_rep_confounded=True
+    rows_k1 = [
+        {"lot": f"L{i}", "run": f"L{i}_R{r}", "val": 100.0 + rng.normal(0, 1.0)}
+        for i in range(4)
+        for r in range(3)
+    ]
+    sum_k1 = estimate_uncertainty_from_dataframe(pd.DataFrame(rows_k1), val_col="val", item_col="lot", run_col="run")
+    assert sum_k1.sites["Site A"].run_rep_confounded is True
+
+    # 2. Multi-site nested with true SI > 0 produces finite orthogonal Satterthwaite df <= (I-1)*(S-1)
+    S, I, R, K = 2, 5, 3, 2
+    u = rng.normal(0, 2.0, (1, I, 1, 1))
+    w = rng.normal(0, 1.5, (S, I, 1, 1))
+    v = rng.normal(0, 0.4, (S, I, R, 1))
+    e = rng.normal(0, 0.3, (S, I, R, K))
+    y = 100.0 + u + w + v + e
+    rows_ms = [
+        {"site": f"S{s}", "lot": f"L{i}", "run": f"S{s}_L{i}_R{r}", "val": y[s, i, r, k]}
+        for s in range(S)
+        for i in range(I)
+        for r in range(R)
+        for k in range(K)
+    ]
+    sum_ms = estimate_uncertainty_from_dataframe(
+        pd.DataFrame(rows_ms), val_col="val", site_col="site", item_col="lot", run_col="run"
+    )
+    assert sum_ms.shared.site_by_item_sd.sd > 0.5
+    assert 1.0 <= sum_ms.shared.site_by_item_sd.df <= float((I - 1) * (S - 1))

@@ -132,10 +132,13 @@ def _fit_three_way_pymc_lmm(
     prior_bias_sd: float,
     margin_half_width: float,
     planned_item_sd: float = 0.0,
+    planned_si_sd: float = 0.0,
+    planned_run_sds: dict[int, float] | None = None,
+    opt_in_run_priors: dict[int, tuple[float, float] | None] | None = None,
     three_way_mode: str = "vs_reference",
     sd_prior_scale_multiplier: float = 1.0,
+    run_prior_sensitivity_mode: str = "baseline",
     pooled_residual_variance: bool = False,
-    planned_run_priors: dict[int, tuple[float, float]] | None = None,
     n_chains: int = 4,
     n_warmup: int = 800,
     n_draws: int = 1000,
@@ -195,26 +198,45 @@ def _fit_three_way_pymc_lmm(
     if has_si_re:
         coords["site_item"] = unique_si.tolist()
 
+    nested_r1_unid_prec = bool(
+        runs_collinear_with_si
+        and len(shared_items) >= 2
+        and (
+            planned_si_sd > 0.0
+            or planned_run_sds is None
+            or any(v > 0.0 for v in planned_run_sds.values())
+        )
+    )
+
     site_tags = ["ref", "rec1", "rec2"]
     run_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
     single_run_prior_info: dict[int, dict[str, Any] | None] = {0: None, 1: None, 2: None}
     single_run_prec_sites: list[str] = []
+    prior_dominant_prec_sites: list[str] = []
     prior_dominant_prec_warnings: list[str] = []
     for s_i, (s_name, tag) in enumerate(zip(site_names, site_tags)):
         mask = site_masks[s_i]
         sub_s = df.loc[mask]
         runs_s = sub_s["run_id"].to_numpy()
         unique_runs_s = np.unique(runs_s)
-        prior_sd_s, prior_df_s = (
-            planned_run_priors.get(s_i, (0.0, 10.0)) if planned_run_priors else (0.0, 10.0)
-        )
+        opt_p = opt_in_run_priors.get(s_i) if opt_in_run_priors else None
+        if opt_p is not None:
+            prior_sd_s, prior_df_s = float(opt_p[0]), float(max(opt_p[1], 2.0))
+            if run_prior_sensitivity_mode == "narrower":
+                prior_sd_s = max(prior_sd_s * 0.5, 1e-9)
+            elif run_prior_sensitivity_mode == "wider_weak":
+                prior_sd_s = prior_sd_s * 2.0
+                prior_df_s = max(prior_df_s * 0.5, 2.0)
+        else:
+            prior_sd_s, prior_df_s = 0.0, 10.0
+
         if len(unique_runs_s) >= 2 and site_counts[s_i] > len(unique_runs_s):
             run_map = {r: idx for idx, r in enumerate(unique_runs_s)}
             run_idx_full = np.zeros(n, dtype=int)
             run_idx_full[mask] = [run_map[r] for r in runs_s]
             coord_name = f"run_{tag}"
             coords[coord_name] = [str(r) for r in unique_runs_s]
-            use_hist_ig = prior_sd_s > 0
+            use_hist_ig = (opt_p is not None) and (prior_sd_s > 0) and (run_prior_sensitivity_mode != "wider_weak")
             nu_run = float(max(prior_df_s, 2.0))
             run_info[s_i] = {
                 "tag": tag,
@@ -229,7 +251,7 @@ def _fit_three_way_pymc_lmm(
             }
             if use_hist_ig:
                 model_notes.append(
-                    f"{s_name}: placed historical InverseGamma(df={nu_run:.1f}, SD={prior_sd_s:.4g}) prior "
+                    f"{s_name}: opted into historical InverseGamma(df={nu_run:.1f}, SD={prior_sd_s:.4g}) prior "
                     f"on between-run variance, updated by {len(unique_runs_s)} experimental runs."
                 )
                 n_items_s = int(sub_s["item_id"].nunique())
@@ -239,13 +261,14 @@ def _fit_three_way_pymc_lmm(
                 else:
                     exp_run_df = max(len(unique_runs_s) - 1, 1)
                 if s_i > 0 and nu_run > float(exp_run_df):
+                    prior_dominant_prec_sites.append(s_name)
                     prior_dominant_prec_warnings.append(
-                        f"Prior dominance note ({s_name}): historical between-run prior (df={nu_run:.1f}) "
-                        f"carries more weight than the transfer's experimental run df ({exp_run_df}); "
-                        "the receiving-site precision comparability posterior is substantially influenced by the prior."
+                        f"Precision comparability blocked ({s_name}): opted-in historical between-run prior "
+                        f"(df={nu_run:.1f}) exceeds the transfer's experimental run df ({exp_run_df}); "
+                        "receiving-site precision cannot be certified by a prior."
                     )
         elif len(unique_runs_s) == 1:
-            if prior_sd_s > 0:
+            if opt_p is not None and prior_sd_s > 0:
                 nu_run = float(max(prior_df_s, 2.0))
                 single_run_prior_info[s_i] = {
                     "tag": tag,
@@ -257,7 +280,7 @@ def _fit_three_way_pymc_lmm(
                 single_run_prec_sites.append(s_name)
                 model_notes.append(
                     f"{s_name} has only 1 distinct run_id: a single run's shift is confounded with site bias "
-                    f"(NOT residual noise). Injected the plan's historical Between-Run SD prior "
+                    f"(NOT residual noise). Injected the opted-in historical Between-Run SD prior "
                     f"(SD={prior_sd_s:.4g}, df={nu_run:.1f}) as a Student-t shift into the posterior."
                 )
             else:
@@ -429,6 +452,8 @@ def _fit_three_way_pymc_lmm(
         "robust_likelihood": robust_likelihood,
         "single_run_unidentifiable_precision": single_run_unidentifiable_precision,
         "single_run_prec_sites": single_run_prec_sites,
+        "nested_r1_unid_prec": nested_r1_unid_prec,
+        "prior_dominant_prec_sites": prior_dominant_prec_sites,
         "prior_dominant_prec_warnings": prior_dominant_prec_warnings,
     }
 
@@ -449,6 +474,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         pooled_residual_variance: bool = False,
         sd_prior_scale_multiplier: float = 1.0,
         bias_prior_scale_multiplier: float = 1.0,
+        run_prior_sensitivity_mode: str = "baseline",
         run_ppc: bool = True,
     ) -> None:
         self.n_chains = n_chains
@@ -460,6 +486,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         self.pooled_residual_variance = pooled_residual_variance
         self.sd_prior_scale_multiplier = sd_prior_scale_multiplier
         self.bias_prior_scale_multiplier = bias_prior_scale_multiplier
+        self.run_prior_sensitivity_mode = run_prior_sensitivity_mode
         self.run_ppc = run_ppc
 
     def validate_data(self, plan: TransferPlan, data: pd.DataFrame) -> list[str]:
@@ -504,10 +531,82 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         c = plan.criteria
         eff_bias_prior = c.effective_prior_bias_sd() * self.bias_prior_scale_multiplier
 
-        planned_run_priors = {
-            idx: (plan.sites[sname].run_sd.sd, plan.sites[sname].run_sd.df)
+        planned_run_sds = {
+            idx: plan.sites[sname].run_sd.sd
             for idx, sname in enumerate(site_names)
         }
+        opt_in_run_priors = {
+            idx: plan.sites[sname].effective_run_prior()
+            for idx, sname in enumerate(site_names)
+        }
+        planned_si_sd = plan.shared_uncertainty.site_by_item_sd.sd
+
+        # Hard unidentifiability fast-fail BEFORE PyMC compilation
+        unidentifiable_mean = False
+        if df["item_id"].nunique() == 1 and planned_si_sd > 0.0:
+            unidentifiable_mean = True
+            warnings.append(
+                f"CRITICAL: Only 1 unique item observed while planned Site×Item SD = {planned_si_sd:.4g} > 0. "
+                "Item-specific matrix bias is confounded with fixed site bias, so standalone 3-way equivalence is unidentifiable."
+            )
+        for s_i, s_name in enumerate(site_names):
+            n_runs_s = int(df.loc[df["site"] == s_name, "run_id"].nunique())
+            if n_runs_s == 1 and planned_run_sds[s_i] > 0.0 and opt_in_run_priors[s_i] is None:
+                unidentifiable_mean = True
+                warnings.append(
+                    f"CRITICAL ({s_name}): Planned Between-Run SD > 0, but only 1 distinct run_id was observed "
+                    "with no opted-in historical run prior. A single run's shift is confounded with fixed site bias, "
+                    "so standalone 3-way equivalence is unidentifiable."
+                )
+
+        if unidentifiable_mean:
+            mean_a = float(df.loc[df["site"] == site_a, "_y"].mean())
+            mean_b = float(df.loc[df["site"] == site_b, "_y"].mean())
+            mean_c = float(df.loc[df["site"] == site_c, "_y"].mean())
+            raw_specs = [
+                (f"{site_b} vs {site_a}", mean_b - mean_a, True),
+                (f"{site_c} vs {site_a}", mean_c - mean_a, True),
+            ]
+            if c.three_way_mode == "all_pairwise":
+                raw_specs.append((f"{site_c} vs {site_b}", mean_c - mean_b, False))
+            unid_comps = [
+                ComparisonOutcome(
+                    comparison=lbl,
+                    estimate=est_v,
+                    se_or_sd=float("nan"),
+                    df=None,
+                    lower_bound=float("nan"),
+                    upper_bound=float("nan"),
+                    equivalence_lower=c.lower_margin,
+                    equivalence_upper=c.upper_margin,
+                    passed_mean=False,
+                    p_value_or_rope_prob=0.0,
+                    metric_label="P(δ in ROPE | data)",
+                    threshold=c.rope_prob_threshold,
+                    sd_ratio_estimate=float("nan") if (c.include_precision_check and has_ratio) else None,
+                    sd_ratio_upper_bound=float("nan") if (c.include_precision_check and has_ratio) else None,
+                    precision_metric=0.0 if (c.include_precision_check and has_ratio) else None,
+                    max_sd_ratio=c.max_sd_ratio if (c.include_precision_check and has_ratio) else None,
+                    passed_precision=False if (c.include_precision_check and has_ratio) else None,
+                )
+                for lbl, est_v, has_ratio in raw_specs
+            ]
+            return EvaluationResult(
+                plan_id=plan.plan_id,
+                method="Three-Way Bayesian LMM (PyMC + ArviZ)",
+                scale=c.scale,
+                overall_pass=False,
+                passed_mean_all=False,
+                passed_precision_all=False if c.include_precision_check else None,
+                comparisons=unid_comps,
+                site_summaries=_compute_site_summaries(df, site_names, c.scale),
+                diagnostics={
+                    "n_observations": int(len(df)),
+                    "unidentifiable": True,
+                },
+                warnings=warnings,
+            )
+
         margin_hw = 0.5 * (c.upper_margin - c.lower_margin)
         fit = _fit_three_way_pymc_lmm(
             df=df,
@@ -515,10 +614,13 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             prior_bias_sd=eff_bias_prior,
             margin_half_width=margin_hw,
             planned_item_sd=plan.shared_uncertainty.item_sd.sd,
+            planned_si_sd=planned_si_sd,
+            planned_run_sds=planned_run_sds,
+            opt_in_run_priors=opt_in_run_priors,
             three_way_mode=c.three_way_mode,
             sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
+            run_prior_sensitivity_mode=self.run_prior_sensitivity_mode,
             pooled_residual_variance=self.pooled_residual_variance,
-            planned_run_priors=planned_run_priors,
             n_chains=self.n_chains,
             n_warmup=self.n_warmup,
             n_draws=self.n_draws,
@@ -532,14 +634,26 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         single_run_prec_block = bool(
             c.include_precision_check and fit.get("single_run_unidentifiable_precision", False)
         )
+        nested_r1_prec_block = bool(
+            c.include_precision_check and fit.get("nested_r1_unid_prec", False)
+        )
+        prior_dom_prec_block = bool(
+            c.include_precision_check and bool(fit.get("prior_dominant_prec_sites"))
+        )
+        precision_blocked = single_run_prec_block or nested_r1_prec_block or prior_dom_prec_block
         if single_run_prec_block:
             blocked_sites = ", ".join(fit.get("single_run_prec_sites", []))
             warnings.append(
                 f"Precision comparability check FAILED (unidentifiable): {blocked_sites} has only 1 experimental run "
-                "with planned Between-Run SD > 0. Mean equivalence borrowed the historical run prior, "
+                "with planned Between-Run SD > 0. Mean equivalence borrowed the opted-in historical run prior, "
                 "but certifying intermediate precision comparability requires >= 2 experimental runs per site."
             )
-        elif c.include_precision_check and fit.get("prior_dominant_prec_warnings"):
+        if nested_r1_prec_block:
+            warnings.append(
+                "Precision comparability check FAILED (unidentifiable): nested R=1 assigns 1 unique run per (site, item) cell, "
+                "confounding per-site run variance with site×item variance. Increase n_runs >= 2."
+            )
+        if prior_dom_prec_block:
             warnings.extend(fit["prior_dominant_prec_warnings"])
         if self.pooled_residual_variance and c.include_precision_check:
             warnings.append(
@@ -609,7 +723,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             prec_prob: float | None = None
             passed_prec: bool | None = None
             if c.include_precision_check and ratio_var is not None:
-                if single_run_prec_block:
+                if precision_blocked:
                     sd_ratio_est = float("nan")
                     sd_ratio_ub = float("nan")
                     prec_prob = 0.0
@@ -693,7 +807,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
 
         # Official ArviZ summary table
         summary_vars = list(contrast_var_names) + [v for v, _ in fit["vc_var_names"]] + [rep_summary_var]
-        if c.include_precision_check and not single_run_prec_block:
+        if c.include_precision_check and not precision_blocked:
             summary_vars.extend(["sd_ratio_BA", "sd_ratio_CA"])
         if self.robust_likelihood:
             summary_vars.append("nu_obs")
@@ -766,9 +880,9 @@ def run_prior_sensitivity_analysis(
     """
     base_sd_mult = base_evaluator.sd_prior_scale_multiplier
     regimes = [
-        ("Baseline (Planned Prior)", 1.0, base_sd_mult),
-        ("Wider / Skeptical for Equivalence (2.5× τ, 2.0× SD scale)", 2.5, max(base_sd_mult * 2.0, 2.0)),
-        ("Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.5× SD scale)", 0.5, max(base_sd_mult * 0.5, 0.5)),
+        ("Baseline (Planned Prior)", 1.0, base_sd_mult, "baseline"),
+        ("Wider / Skeptical for Equivalence (2.5× τ, 2.0× SD scale / Weak Run)", 2.5, max(base_sd_mult * 2.0, 2.0), "wider_weak"),
+        ("Narrower / Stronger Zero-Shrinkage (0.5× τ, 0.5× SD scale)", 0.5, max(base_sd_mult * 0.5, 0.5), "narrower"),
     ]
     rows: list[dict[str, Any]] = []
     # Use streamlined draws for fast interactive sensitivity check while keeping solid convergence
@@ -776,7 +890,7 @@ def run_prior_sensitivity_analysis(
     sens_warm = min(base_evaluator.n_warmup, 500)
     sens_draws = min(base_evaluator.n_draws, 600)
 
-    for regime_label, bias_mult, sd_mult in regimes:
+    for regime_label, bias_mult, sd_mult, run_sens_mode in regimes:
         ev = ThreeWayBayesianLMMEvaluator(
             n_chains=sens_chains,
             n_warmup=sens_warm,
@@ -787,6 +901,7 @@ def run_prior_sensitivity_analysis(
             pooled_residual_variance=base_evaluator.pooled_residual_variance,
             sd_prior_scale_multiplier=sd_mult,
             bias_prior_scale_multiplier=bias_mult,
+            run_prior_sensitivity_mode=run_sens_mode,
             run_ppc=False,
         )
         res = ev.evaluate(plan, data)

@@ -318,7 +318,7 @@ def test_tost_log_scale_ip_df_and_nested_paired_t_reduction():
 
 
 def test_three_way_single_run_injects_historical_prior_shift():
-    """Option (a): R=1 with planned run_sd > 0 must inject Student-t shift prior so H0 boundary is controlled."""
+    """R=1 with run_sd > 0 hard-fails by default; when opted in, injects Student-t shift prior."""
     plan_r1 = _make_plan("three_way", scale="absolute", three_way_mode="vs_reference")
     for su in plan_r1.sites.values():
         su.run_sd = VarianceComponent(sd=0.8, df=15.0)
@@ -326,8 +326,18 @@ def test_three_way_single_run_injects_historical_prior_shift():
     plan_r1.design = DesignSpec(n_items=3, n_runs=1, n_reps=3, run_structure="crossed")
     df_r1 = simulate_completed_experiment(plan_r1, true_bias_b=2.0, true_bias_c=0.0, seed=404)
     ev = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=300, n_draws=400, run_ppc=False)
+
+    # Default weakly informative: hard unidentifiability block without MCMC
+    res_blocked = ev.evaluate(plan_r1, df_r1)
+    assert res_blocked.overall_pass is False
+    assert res_blocked.passed_mean_all is False
+    assert any("CRITICAL" in w for w in res_blocked.warnings)
+
+    # Opted-in historical prior: injects Student-t shift
+    for su in plan_r1.sites.values():
+        su.use_informative_run_prior = True
     res = ev.evaluate(plan_r1, df_r1)
-    assert any("Injected the plan's historical Between-Run SD prior" in w for w in res.warnings)
+    assert any("Injected the opted-in historical Between-Run SD prior" in w for w in res.warnings)
     # Posterior SD for B vs A must reflect the historical run_sd (~sqrt(2)*0.8 ≈ 1.13), NOT tiny rep_sd/3 (~0.12)!
     assert res.comparisons[0].se_or_sd > 0.75
 
@@ -446,8 +456,10 @@ def test_reml_scaling_analytic_grad_unidentifiability_and_mls():
 
 
 def test_three_way_pymc_r1_precision_block_ig_prior_and_robust():
-    """Verify 3-way crossed R=1 precision block, informative run_var InverseGamma prior, and robust Student-t."""
+    """Verify 3-way crossed R=1 precision block, opted-in run_var InverseGamma prior, and robust Student-t."""
     plan_3 = _make_plan("three_way", scale="absolute", include_precision=True, three_way_mode="vs_reference")
+    for su in plan_3.sites.values():
+        su.use_informative_run_prior = True
     plan_3.design = DesignSpec(n_items=3, n_runs=1, n_reps=2, run_structure="crossed")
     df_r1 = simulate_completed_experiment(plan_3, true_bias_b=0.0, true_bias_c=0.0, seed=61)
     ev_fast = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=250, n_draws=300, run_ppc=False)
@@ -457,12 +469,13 @@ def test_three_way_pymc_r1_precision_block_ig_prior_and_robust():
     assert math.isnan(res_r1.comparisons[0].sd_ratio_estimate or 0.0)
     assert any("unidentifiable" in w.lower() for w in res_r1.warnings)
 
-    # R=2 uses informative historical InverseGamma prior on run_var and converges cleanly
+    # R=2 uses opted-in informative InverseGamma prior on run_var and blocks prior-dominated receiving-site precision
     plan_3.design = DesignSpec(n_items=3, n_runs=2, n_reps=2, run_structure="crossed")
     df_r2 = simulate_completed_experiment(plan_3, true_bias_b=0.0, true_bias_c=0.0, seed=62)
     ev_r2 = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=500, n_draws=400, target_accept=0.95, run_ppc=False)
     res_r2 = ev_r2.evaluate(plan_3, df_r2)
     assert any("InverseGamma" in w for w in res_r2.warnings)
+    assert res_r2.passed_precision_all is False  # Receiving site df=20 > exp_run_df=1 -> prior-dominated block
     assert res_r2.diagnostics["max_r_hat"] < 1.05
     assert res_r2.diagnostics["min_ess"] > 200
 
@@ -474,3 +487,59 @@ def test_three_way_pymc_r1_precision_block_ig_prior_and_robust():
     nu_row = [r for r in res_rob.diagnostics["arviz_summary"] if r.get("index") == "nu_obs"][0]
     assert float(nu_row["mean"]) > 2.0
     assert any("nu_obs > 2" in w for w in res_rob.warnings)
+
+
+def test_new_evaluation_statistical_guards_and_unbalanced_mls():
+    """Regression tests for 3-way I=1 block, prior sensitivity with IG, unbalanced MLS, and nested R=1 precision block."""
+    # 1. 3-way I=1 with site_by_item_sd > 0 hard-fails without MCMC
+    plan_i1 = _make_plan("three_way", scale="absolute")
+    plan_i1.shared_uncertainty = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(0.5, 20.0))
+    plan_i1.design = DesignSpec(n_items=1, n_runs=4, n_reps=2)
+    df_i1 = simulate_completed_experiment(plan_i1, seed=12)
+    ev_3 = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=200, n_draws=250, run_ppc=False)
+    res_i1 = ev_3.evaluate(plan_i1, df_i1)
+    assert res_i1.overall_pass is False
+    assert res_i1.diagnostics.get("unidentifiable") is True
+
+    # 2. 3-way nested R=1 precision check blocked
+    plan_nest = _make_plan("three_way", scale="absolute", include_precision=True)
+    plan_nest.design = DesignSpec(n_items=4, n_runs=1, n_reps=2, run_structure="nested")
+    df_nest = simulate_completed_experiment(plan_nest, seed=13)
+    res_nest = ev_3.evaluate(plan_nest, df_nest)
+    assert res_nest.passed_precision_all is False
+    assert any("nested r=1" in w.lower() for w in res_nest.warnings)
+
+    # 3. Prior sensitivity actually perturbs opted-in InverseGamma run priors
+    plan_ig = _make_plan("three_way", scale="absolute")
+    plan_ig.design = DesignSpec(n_items=3, n_runs=2, n_reps=2)
+    for su in plan_ig.sites.values():
+        su.run_sd = VarianceComponent(sd=0.05, df=30.0)
+        su.use_informative_run_prior = True
+    # Generate data with much larger true run_sd (0.8) so IG(0.05, df=30) strongly conflicts with data
+    plan_dgp = _make_plan("three_way", scale="absolute")
+    plan_dgp.design = DesignSpec(n_items=3, n_runs=2, n_reps=2)
+    for su in plan_dgp.sites.values():
+        su.run_sd = VarianceComponent(sd=0.8, df=30.0)
+    df_conf = simulate_completed_experiment(plan_dgp, true_bias_b=0.5, true_bias_c=0.0, seed=14)
+    sens = run_prior_sensitivity_analysis(plan_ig, df_conf, ev_3)
+    p_base = float(sens.loc[sens["Prior Regime"].str.startswith("Baseline"), "P(δ ∈ ROPE)"].iloc[0])
+    p_wide = float(sens.loc[sens["Prior Regime"].str.startswith("Wider"), "P(δ ∈ ROPE)"].iloc[0])
+    assert abs(p_base - p_wide) > 0.05
+
+    # 4. Unbalanced missing-row 2-way evaluation preserves 2-term orthogonal MLS (not 1-term fallback)
+    from src.evaluation.tost import _extract_site_mls_ms_terms
+
+    plan_2 = _make_plan("two_way", scale="absolute", include_precision=True)
+    plan_2.design = DesignSpec(n_items=4, n_runs=5, n_reps=2)
+    df_2 = simulate_completed_experiment(plan_2, seed=15)
+    sub_b = df_2.loc[df_2["site"] == "Site B"].iloc[1:].copy()
+    sub_b["_y"] = sub_b["observed_value"]
+    terms = _extract_site_mls_ms_terms(sub_b, ip_var_reml=0.2, df_reml_ip=10.0)
+    assert len(terms) == 2
+
+    # 5. 3-way I=1, R=4, K=1 evaluates cleanly (aligned single-IP model)
+    plan_k1 = _make_plan("three_way", scale="absolute", include_precision=True)
+    plan_k1.design = DesignSpec(n_items=1, n_runs=4, n_reps=1)
+    df_k1 = simulate_completed_experiment(plan_k1, seed=16)
+    res_k1 = ev_3.evaluate(plan_k1, df_k1)
+    assert res_k1.passed_precision_all is not None

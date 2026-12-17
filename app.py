@@ -166,7 +166,7 @@ def _render_terminology_guide() -> None:
 - **Replicates (Within-Run Repetitions):** Repeated preparations or measurements of the **same item within the same run** under repeatability conditions (same analyst, day, and calibration).
   - **Repeatability SD ($\\sigma_{\\text{rep}}$):** Pure within-run measurement noise.
 - **Intermediate Precision SD ($\\sigma_{\\text{IP}}$):** Total within-site reproducibility, $\\sigma_{\\text{IP}} = \\sqrt{\\sigma_{\\text{run}}^2 + \\sigma_{\\text{rep}}^2}$.
-- **Degrees of Freedom (df):** Sample size behind a historical SD estimate (e.g., $n - 1$). In **3-way Bayesian evaluation (and planning)**, `Between-Run df` sets the strength of the informative historical Inverse-Gamma prior on between-run variance ($\\sigma_{\\text{run},s}^2$); **2-way frequentist TOST** evaluates power directly at the entered planning SDs without prior df.
+- **Degrees of Freedom (df):** Sample size behind a historical SD estimate (e.g., $n - 1$). By default, **3-way Bayesian evaluation (and planning)** uses weakly informative margin-anchored $\\text{Half-}t_4$ priors everywhere so the transfer data drives the decision (with an explicit per-site opt-in for an informative historical $\\text{InverseGamma}$ between-run prior when genuine site history exists); **2-way frequentist TOST** evaluates power directly at the entered planning SDs.
             """
         )
 
@@ -420,6 +420,49 @@ def _configure_site_uncertainty(
         key=f"site_mode_{site_index}",
     )
 
+    def _maybe_attach_opt_in_run_prior(su: SiteUncertainty, allow_opt_in: bool = True) -> SiteUncertainty:
+        if transfer_type != "three_way" or not allow_opt_in:
+            return su
+        use_opt = st.checkbox(
+            "Use Historical Between-Run SD as Informative Prior (InverseGamma)",
+            value=False,
+            key=f"site_opt_prior_{site_index}",
+            help=(
+                "Default OFF uses a weakly informative Half-t(4) prior everywhere so transfer data drives the "
+                "verdict. Only opt in when this site has genuine validated historical run data (typically Reference Site A)."
+            ),
+        )
+        if not use_opt:
+            return su
+        pc1, pc2 = st.columns(2)
+        default_sd_disp = (
+            log_sd_to_cv(su.run_sd.sd) * 100.0 if is_log else su.run_sd.sd
+        )
+        pr_sd_in = float(
+            pc1.number_input(
+                f"Prior Between-Run {sd_unit_label}",
+                min_value=0.0,
+                value=float(default_sd_disp),
+                step=0.05,
+                format="%.4f",
+                key=f"site_prior_sd_{site_index}",
+            )
+        )
+        pr_df_in = float(
+            pc2.number_input(
+                "Prior Run df",
+                min_value=2.0,
+                max_value=1000.0,
+                value=float(max(su.run_sd.df, 2.0)),
+                step=1.0,
+                key=f"site_prior_df_{site_index}",
+            )
+        )
+        su.use_informative_run_prior = True
+        su.prior_run_sd = _sd_input_value_to_analysis_scale(pr_sd_in, scale)
+        su.prior_run_df = pr_df_in
+        return su
+
     if mode.startswith("Copy from") and ref_site is not None:
         inflation = st.slider(
             f"Conservative SD Inflation Factor for {site_name}",
@@ -430,42 +473,23 @@ def _configure_site_uncertainty(
             key=f"site_infl_{site_index}",
             help="Multiply reference site SDs by this factor (e.g., 1.10 = assume 10% higher variability at receiving site).",
         )
-        if transfer_type == "three_way":
-            rec_run_df = float(
-                st.number_input(
-                    "Historical Prior df (Between-Run)",
-                    min_value=2.0,
-                    max_value=1000.0,
-                    value=4.0,
-                    step=1.0,
-                    key=f"site_copy_df_{site_index}",
-                    help=(
-                        "Prior strength (Inverse-Gamma df) on this site's Between-Run SD in 3-way Bayesian evaluation. "
-                        "Use a small df (e.g. 3–5) when copying Site A's SDs so Site A's history does not overpower "
-                        "receiving-site transfer data."
-                    ),
-                )
-            )
-            rec_rep_df = float(ref_site.rep_sd.df)
-        else:
-            rec_run_df = float(ref_site.run_sd.df)
-            rec_rep_df = float(ref_site.rep_sd.df)
         return SiteUncertainty(
             site_name=site_name,
             mean=ref_site.mean,
             run_sd=VarianceComponent(
                 sd=ref_site.run_sd.sd * inflation,
-                df=rec_run_df,
+                df=float(ref_site.run_sd.df),
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             rep_sd=VarianceComponent(
                 sd=ref_site.rep_sd.sd * inflation,
-                df=rec_rep_df,
+                df=float(ref_site.rep_sd.df),
                 source="copied",
                 notes=f"Copied from {ref_site.site_name} × {inflation:.2f}",
             ),
             source="copied",
+            use_informative_run_prior=False,
         )
 
     data_site_obj: SiteUncertainty | None = None
@@ -486,14 +510,17 @@ def _configure_site_uncertainty(
             f"Run SD = {_analysis_scale_to_display(data_site_obj.run_sd.sd, scale)} (df={data_site_obj.run_sd.df:.1f}) | "
             f"Rep SD = {_analysis_scale_to_display(data_site_obj.rep_sd.sd, scale)} (df={data_site_obj.rep_sd.df:.1f})"
         )
-        return SiteUncertainty(
-            site_name=site_name,
-            mean=data_site_obj.mean,
-            run_sd=data_site_obj.run_sd,
-            rep_sd=data_site_obj.rep_sd,
-            source="data",
-            n_observations=data_site_obj.n_observations,
-            ip_df_override=data_site_obj.ip_df_override,
+        return _maybe_attach_opt_in_run_prior(
+            SiteUncertainty(
+                site_name=site_name,
+                mean=data_site_obj.mean,
+                run_sd=data_site_obj.run_sd,
+                rep_sd=data_site_obj.rep_sd,
+                source="data",
+                n_observations=data_site_obj.n_observations,
+                ip_df_override=data_site_obj.ip_df_override,
+                run_rep_confounded=data_site_obj.run_rep_confounded,
+            )
         )
 
     # Manual or Pooled entry
@@ -625,22 +652,26 @@ def _configure_site_uncertainty(
             f"Pooled result → Run SD = {_analysis_scale_to_display(pooled_run.sd, scale)} (df={pooled_run.df:.1f}), "
             f"Rep SD = {_analysis_scale_to_display(pooled_rep.sd, scale)} (df={pooled_rep.df:.1f})"
         )
-        return SiteUncertainty(
-            site_name=site_name,
-            mean=mean_val,
-            run_sd=pooled_run,
-            rep_sd=pooled_rep,
-            source="pooled",
-            n_observations=data_site_obj.n_observations,
+        return _maybe_attach_opt_in_run_prior(
+            SiteUncertainty(
+                site_name=site_name,
+                mean=mean_val,
+                run_sd=pooled_run,
+                rep_sd=pooled_rep,
+                source="pooled",
+                n_observations=data_site_obj.n_observations,
+            )
         )
 
-    return SiteUncertainty(
-        site_name=site_name,
-        mean=mean_val,
-        run_sd=manual_run_vc,
-        rep_sd=manual_rep_vc,
-        source="manual",
-        ip_df_override=manual_ip_df_override,
+    return _maybe_attach_opt_in_run_prior(
+        SiteUncertainty(
+            site_name=site_name,
+            mean=mean_val,
+            run_sd=manual_run_vc,
+            rep_sd=manual_rep_vc,
+            source="manual",
+            ip_df_override=manual_ip_df_override,
+        )
     )
 
 

@@ -27,7 +27,11 @@ import numpy as np
 import pandas as pd
 from scipy import optimize, stats
 
-from src.data_ingestion import estimate_uncertainty_from_dataframe, log_sd_to_cv
+from src.data_ingestion import (
+    estimate_uncertainty_from_dataframe,
+    extract_orthogonal_ip_ms_terms,
+    log_sd_to_cv,
+)
 from src.evaluation.interface import (
     ComparisonOutcome,
     EvaluationResult,
@@ -534,18 +538,37 @@ def _fit_two_way_reml_lmm(
         else:
             site_ip_dfs[s_name] = df_anova_ip
 
-    # Extract balanced orthogonal ANOVA MS terms for Burdick-Graybill MLS precision check
+    # Extract orthogonal ANOVA MS terms on `_y` per site for Burdick-Graybill MLS precision check.
+    # Always uses unconstrained per-site MS terms (even when mean TOST uses pooled residuals)
+    # so numerator and denominator remain statistically independent.
     site_mls_terms: dict[str, list[tuple[float, float]]] = {}
     for s_name, ip_var_s in [(site_ref, ip_var_ref), (site_rec, ip_var_rec)]:
         sub_s = df.loc[df["site"] == s_name]
         df_s_ip = site_ip_dfs[s_name]
-        if pooled_residual_variance:
-            site_mls_terms[s_name] = [(max(ip_var_s, 1e-30), max(df_s_ip, 1.0))]
+        if pooled_residual_variance and int(sub_s["run_id"].nunique()) < 2:
+            try:
+                est_unpooled = estimate_uncertainty_from_dataframe(
+                    df=sub_s,
+                    val_col="_y",
+                    scale="absolute",
+                    site_col="site",
+                    item_col="item_id" if sub_s["item_id"].nunique() >= 2 else None,
+                    run_col=None,
+                    default_site_name=s_name,
+                )
+                su_u = est_unpooled.sites[s_name]
+                site_mls_terms[s_name] = [
+                    (max(su_u.rep_sd.sd ** 2, 1e-30), max(su_u.rep_sd.df, 1.0))
+                ]
+            except Exception:
+                site_mls_terms[s_name] = [(max(ip_var_s, 1e-30), max(df_s_ip, 1.0))]
         else:
             site_mls_terms[s_name] = _extract_site_mls_ms_terms(
                 sub_s=sub_s,
                 ip_var_reml=ip_var_s,
                 df_reml_ip=df_s_ip,
+                site_name=s_name,
+                notes_out=model_notes,
             )
 
     return {
@@ -580,6 +603,8 @@ def _extract_site_mls_ms_terms(
     sub_s: pd.DataFrame,
     ip_var_reml: float,
     df_reml_ip: float,
+    site_name: str = "",
+    notes_out: list[str] | None = None,
 ) -> list[tuple[float, float]]:
     """Extract orthogonal ANOVA (c_k * MS_k, df_k) terms on `_y` for MLS precision ratio tests."""
     n_runs_s = int(sub_s["run_id"].nunique())
@@ -631,7 +656,20 @@ def _extract_site_mls_ms_terms(
             return [(max(c1 * ms_run, 1e-30), df_run), (max(c2 * ms_rep, 1e-30), df_rep)]
         return [(max(ms_run, 1e-30), df_run)]
 
-    # Fallback for unbalanced missing-row run-sheets or nested R=1 with planned run_sd=0
+    # Unbalanced crossed (Henderson III) or unbalanced nested ANOVA orthogonal MS decomposition
+    unbal_terms = extract_orthogonal_ip_ms_terms(
+        sub_df=sub_s, val_col="_y", item_col="item_id", run_col="run_id"
+    )
+    if unbal_terms is not None:
+        return unbal_terms
+
+    # Fallback only for degenerate layouts lacking multi-df run/residual separation
+    if notes_out is not None:
+        tag = f" ({site_name})" if site_name else ""
+        notes_out.append(
+            f"Precision MLS{tag}: layout could not be decomposed into orthogonal run/repeatability MS terms; "
+            "using single-term Satterthwaite IP approximation."
+        )
     return [(max(ip_var_reml, 1e-30), max(df_reml_ip, 1.0))]
 
 
@@ -721,8 +759,8 @@ class TwoWayTOSTEvaluator(MethodTransferEvaluator):
         warnings.extend(fit["model_notes"])
         if self.pooled_residual_variance and plan.criteria.include_precision_check:
             warnings.append(
-                "Note: Pooled residual variance constrains within-run repeatability to be equal across sites; "
-                "use heteroscedastic residuals for an unconstrained precision ratio check."
+                "Note: Pooled residual variance was used for mean TOST, while precision comparability "
+                "was evaluated on unconstrained per-site orthogonal MS terms to preserve test independence."
             )
         if not fit["reml_converged"]:
             warnings.append("REML optimizer did not report full convergence; verify data structure and variance estimates.")

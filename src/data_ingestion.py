@@ -277,19 +277,12 @@ def _one_way_random_effects_anova(
     )
 
 
-def _two_way_crossed_henderson_anova(
+def _two_way_crossed_henderson_ms_stats(
     y: np.ndarray,
     items: np.ndarray,
     runs: np.ndarray,
-) -> tuple[float, float, float, float, float, float, float]:
-    """Exact Henderson Method III (fitting constants) ANOVA for crossed item x run layouts.
-
-    Handles both balanced and unbalanced layouts (including K = 1 replicate per cell) without
-    confounding run variance into item_sd or using unadjusted residual df.
-
-    Returns:
-        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df)
-    """
+) -> dict[str, Any]:
+    """Compute Henderson Method III orthogonal sums of squares and expected MS coefficients."""
     n = len(y)
     _, item_inv = np.unique(items, return_inverse=True)
     _, run_inv = np.unique(runs, return_inverse=True)
@@ -346,6 +339,48 @@ def _two_way_crossed_henderson_anova(
     ms_run = ss_run_adj / df_run if df_run > 0 else 0.0
     ms_item = ss_item_adj / df_item if df_item > 0 else 0.0
 
+    mls_terms: list[tuple[float, float]] | None = None
+    if df_run > 0 and df_e > 0 and k_run > 0:
+        c1 = min(1.0 / k_run, 1.0)
+        c2 = max(1.0 - c1, 0.0)
+        if c2 > 1e-12:
+            mls_terms = [(max(c1 * ms_run, 1e-30), df_run), (max(c2 * ms_e, 1e-30), df_e)]
+        else:
+            mls_terms = [(max(c1 * ms_run, 1e-30), df_run)]
+    elif df_run > 0 and k_run > 0 and df_e <= 0:
+        mls_terms = [(max(ms_run / max(k_run, 1.0), 1e-30), df_run)]
+
+    return {
+        "ms_e": ms_e,
+        "df_e": df_e,
+        "ms_run": ms_run,
+        "df_run": df_run,
+        "k_run": k_run,
+        "ms_item": ms_item,
+        "df_item": df_item,
+        "k_item": k_item,
+        "mls_terms": mls_terms,
+    }
+
+
+def _two_way_crossed_henderson_anova(
+    y: np.ndarray,
+    items: np.ndarray,
+    runs: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Exact Henderson Method III (fitting constants) ANOVA for crossed item x run layouts.
+
+    Handles both balanced and unbalanced layouts (including K = 1 replicate per cell) without
+    confounding run variance into item_sd or using unadjusted residual df.
+
+    Returns:
+        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df)
+    """
+    st = _two_way_crossed_henderson_ms_stats(y, items, runs)
+    ms_e, df_e = st["ms_e"], st["df_e"]
+    ms_run, df_run, k_run = st["ms_run"], st["df_run"], st["k_run"]
+    ms_item, df_item, k_item = st["ms_item"], st["df_item"], st["k_item"]
+
     var_rep = max(ms_e, 0.0)
     var_run = max((ms_run - ms_e) / k_run, 0.0) if (k_run > 0 and df_run > 0) else 0.0
     var_item = max((ms_item - ms_e) / k_item, 0.0) if (k_item > 0 and df_item > 0) else 0.0
@@ -394,18 +429,12 @@ def _two_way_crossed_henderson_anova(
     )
 
 
-def _two_way_nested_anova(
+def _two_way_nested_anova_ms_stats(
     y: np.ndarray,
     items: np.ndarray,
     runs: np.ndarray,
-) -> tuple[float, float, float, float, float, float, float, bool]:
-    """Exact unbalanced two-stage nested ANOVA for runs nested within items (Searle et al., 1992).
-
-    Model: y_{ijk} = mu + u_i + v_{ij} + eps_{ijk}, with C = sum_i R_i distinct (item, run) cells.
-
-    Returns:
-        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df, run_rep_confounded)
-    """
+) -> dict[str, Any]:
+    """Compute exact unbalanced two-stage nested ANOVA orthogonal MS statistics."""
     n = len(y)
     _, item_inv = np.unique(items, return_inverse=True)
     cell_keys = np.array([f"{it}__{rn}" for it, rn in zip(items, runs)], dtype=object)
@@ -446,6 +475,49 @@ def _two_way_nested_anova(
     k2 = (term_within_item - float(np.sum(cell_counts ** 2)) / float(n)) / df_item if df_item > 0 else 0.0
     k3 = (float(n) - float(np.sum(item_counts ** 2)) / float(n)) / df_item if df_item > 0 else 0.0
 
+    mls_terms: list[tuple[float, float]] | None = None
+    if df_run > 0 and df_rep > 0 and k1 > 0:
+        c1 = min(1.0 / k1, 1.0)
+        c2 = max(1.0 - c1, 0.0)
+        if c2 > 1e-12:
+            mls_terms = [(max(c1 * ms_run, 1e-30), df_run), (max(c2 * ms_rep, 1e-30), df_rep)]
+        else:
+            mls_terms = [(max(c1 * ms_run, 1e-30), df_run)]
+    elif df_run > 0 and df_rep <= 0:
+        mls_terms = [(max(ms_run, 1e-30), df_run)]
+
+    return {
+        "ms_item": ms_item,
+        "df_item": df_item,
+        "ms_run": ms_run,
+        "df_run": df_run,
+        "ms_rep": ms_rep,
+        "df_rep": df_rep,
+        "k1": k1,
+        "k2": k2,
+        "k3": k3,
+        "mls_terms": mls_terms,
+    }
+
+
+def _two_way_nested_anova(
+    y: np.ndarray,
+    items: np.ndarray,
+    runs: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, bool, dict[str, Any]]:
+    """Exact unbalanced two-stage nested ANOVA for runs nested within items (Searle et al., 1992).
+
+    Model: y_{ijk} = mu + u_i + v_{ij} + eps_{ijk}, with C = sum_i R_i distinct (item, run) cells.
+
+    Returns:
+        (item_sd, item_df, run_sd, run_df, rep_sd, rep_df, ip_df, run_rep_confounded, ms_stats)
+    """
+    st = _two_way_nested_anova_ms_stats(y, items, runs)
+    ms_item, df_item = st["ms_item"], st["df_item"]
+    ms_run, df_run = st["ms_run"], st["df_run"]
+    ms_rep, df_rep = st["ms_rep"], st["df_rep"]
+    k1, k2, k3 = st["k1"], st["k2"], st["k3"]
+
     if df_rep <= 0:
         # K = 1 per nested run: run and repeatability are confounded into total IP variance = MS_run
         var_ip = max(ms_run, 0.0)
@@ -469,6 +541,7 @@ def _two_way_nested_anova(
             float(max(df_run, 1.0)),
             float(max(df_run, 1.0)),
             True,
+            st,
         )
 
     var_rep = max(ms_rep, 0.0)
@@ -521,7 +594,52 @@ def _two_way_nested_anova(
         float(max(df_rep, 1.0)),
         float(max(df_ip, 1.0)),
         False,
+        st,
     )
+
+
+def extract_orthogonal_ip_ms_terms(
+    sub_df: pd.DataFrame,
+    val_col: str = "_y",
+    item_col: str = "item_id",
+    run_col: str = "run_id",
+) -> list[tuple[float, float]] | None:
+    """Extract orthogonal (c_k * MS_k, df_k) terms for intermediate precision on unbalanced site data."""
+    y = pd.to_numeric(sub_df[val_col], errors="coerce").dropna().to_numpy(dtype=float)
+    valid_mask = pd.to_numeric(sub_df[val_col], errors="coerce").notna()
+    clean_df = sub_df.loc[valid_mask]
+    if len(y) < 2 or run_col not in clean_df.columns or clean_df[run_col].nunique(dropna=True) < 2:
+        return None
+    runs = clean_df[run_col].astype(str).to_numpy()
+    has_item = item_col in clean_df.columns and clean_df[item_col].nunique(dropna=True) >= 2
+    if has_item:
+        items = clean_df[item_col].astype(str).to_numpy()
+        is_crossed = bool((clean_df.groupby(run_col)[item_col].nunique() > 1).any())
+        if is_crossed:
+            return _two_way_crossed_henderson_ms_stats(y, items, runs)["mls_terms"]
+        return _two_way_nested_anova_ms_stats(y, items, runs)["mls_terms"]
+
+    # 1-way random-effects ANOVA on runs
+    _, inv = np.unique(runs, return_inverse=True)
+    g = int(inv.max()) + 1
+    n_total = len(y)
+    if g < 2 or n_total <= g:
+        return None
+    counts = np.bincount(inv).astype(float)
+    group_means = np.bincount(inv, weights=y) / counts
+    grand_mean = float(np.mean(y))
+    df_b = float(g - 1)
+    df_w = float(n_total - g)
+    ms_b = float(np.sum(counts * (group_means - grand_mean) ** 2)) / df_b
+    ms_w = float(np.sum((y - group_means[inv]) ** 2)) / df_w
+    k0 = (n_total - float(np.sum(counts ** 2)) / n_total) / df_b
+    if k0 <= 0:
+        return None
+    c1 = min(1.0 / k0, 1.0)
+    c2 = max(1.0 - c1, 0.0)
+    if c2 > 1e-12:
+        return [(max(c1 * ms_b, 1e-30), df_b), (max(c2 * ms_w, 1e-30), df_w)]
+    return [(max(c1 * ms_b, 1e-30), df_b)]
 
 
 def _estimate_single_site_components(
@@ -530,8 +648,18 @@ def _estimate_single_site_components(
     item_col: str | None,
     run_col: str | None,
     scale: ScaleType,
-) -> tuple[float, VarianceComponent, VarianceComponent, VarianceComponent | None, float, bool, list[str]]:
-    """Estimate mean, run_sd, rep_sd, optional within-site item_sd, IP df, and crossed flag."""
+) -> tuple[
+    float,
+    VarianceComponent,
+    VarianceComponent,
+    VarianceComponent | None,
+    float,
+    bool,
+    bool,
+    dict[str, float] | None,
+    list[str],
+]:
+    """Estimate mean, run_sd, rep_sd, optional within-site item_sd, IP df, crossed flag, confounded flag, nested MS, and notes."""
     notes: list[str] = []
     raw_vals = pd.to_numeric(sub_df[val_col], errors="coerce").dropna().to_numpy(dtype=float)
     valid_mask = pd.to_numeric(sub_df[val_col], errors="coerce").notna()
@@ -555,6 +683,8 @@ def _estimate_single_site_components(
 
     item_vc: VarianceComponent | None = None
     is_crossed_site = True
+    confounded_flag = False
+    nested_ms_stats: dict[str, float] | None = None
 
     if has_item and has_run:
         items = clean_df[item_col].astype(str).to_numpy()
@@ -590,7 +720,9 @@ def _estimate_single_site_components(
                 rep_df_est,
                 ip_df_est,
                 confounded,
+                nested_ms_stats,
             ) = _two_way_nested_anova(y, items, runs)
+            confounded_flag = bool(confounded)
             n_cells = int(clean_df.groupby([item_col, run_col]).ngroups)
             notes.append(
                 f"Detected nested run-within-item structure ({n_items_u} items, {n_cells} item-runs); "
@@ -686,7 +818,17 @@ def _estimate_single_site_components(
         )
         notes.append("Single-level data (no item or run grouping); estimated total SD.")
 
-    return native_mean, run_vc, rep_vc, item_vc, float(max(ip_df_est, 1.0)), is_crossed_site, notes
+    return (
+        native_mean,
+        run_vc,
+        rep_vc,
+        item_vc,
+        float(max(ip_df_est, 1.0)),
+        is_crossed_site,
+        confounded_flag,
+        nested_ms_stats,
+        notes,
+    )
 
 
 @dataclass
@@ -732,13 +874,24 @@ def estimate_uncertainty_from_dataframe(
 
     site_results: dict[str, SiteUncertainty] = {}
     site_is_crossed: dict[str, bool] = {}
+    site_nested_ms: dict[str, dict[str, float] | None] = {}
     item_components: list[VarianceComponent] = []
     all_notes: list[str] = []
 
     detected_sites = list(dict.fromkeys(work["_site"].tolist()))
     for site_name in detected_sites:
         sub = work.loc[work["_site"] == site_name]
-        mean_val, run_vc, rep_vc, item_vc, ip_df_val, is_crossed_s, notes = _estimate_single_site_components(
+        (
+            mean_val,
+            run_vc,
+            rep_vc,
+            item_vc,
+            ip_df_val,
+            is_crossed_s,
+            confounded_s,
+            nested_ms_s,
+            notes,
+        ) = _estimate_single_site_components(
             sub_df=sub,
             val_col=val_col,
             item_col=item_col,
@@ -753,8 +906,10 @@ def estimate_uncertainty_from_dataframe(
             source="data",
             n_observations=len(sub),
             ip_df_override=ip_df_val,
+            run_rep_confounded=confounded_s,
         )
         site_is_crossed[site_name] = is_crossed_s
+        site_nested_ms[site_name] = nested_ms_s
         if item_vc is not None:
             item_components.append(item_vc)
         for n in notes:
@@ -827,14 +982,32 @@ def estimate_uncertainty_from_dataframe(
                         su = site_results[s_name]
                         inv_n_avg = float(np.mean(1.0 / np.maximum(cnt_piv[s_name].to_numpy(dtype=float), 1.0)))
                         rep_contrib = (su.rep_sd.sd ** 2) * inv_n_avg / float(n_s_sh)
-                        v_cell_err += rep_contrib
-                        if rep_contrib > 0:
-                            cell_err_terms.append((-1.0, rep_contrib, su.rep_sd.df))
-                        if not site_is_crossed.get(s_name, True) and su.run_sd.sd > 0:
+                        if (not site_is_crossed.get(s_name, True)) and su.run_sd.sd > 0:
                             inv_r_avg = float(np.mean(1.0 / np.maximum(run_piv[s_name].to_numpy(dtype=float), 1.0)))
                             run_contrib = (su.run_sd.sd ** 2) * inv_r_avg / float(n_s_sh)
-                            v_cell_err += run_contrib
-                            cell_err_terms.append((-1.0, run_contrib, su.run_sd.df))
+                            v_cell_err += rep_contrib + run_contrib
+                            nms = site_nested_ms.get(s_name)
+                            if (
+                                nms is not None
+                                and nms["df_run"] > 0
+                                and nms["df_rep"] > 0
+                                and nms["k1"] > 0
+                            ):
+                                c_r = inv_r_avg / (nms["k1"] * float(n_s_sh))
+                                c_e = (inv_n_avg - inv_r_avg / nms["k1"]) / float(n_s_sh)
+                                if c_r > 1e-12 and nms["ms_run"] > 0:
+                                    cell_err_terms.append((-c_r, nms["ms_run"], nms["df_run"]))
+                                if abs(c_e) > 1e-12 and nms["ms_rep"] > 0:
+                                    cell_err_terms.append((-c_e, nms["ms_rep"], nms["df_rep"]))
+                            else:
+                                if rep_contrib > 0:
+                                    cell_err_terms.append((-1.0, rep_contrib, su.rep_sd.df))
+                                if run_contrib > 0:
+                                    cell_err_terms.append((-1.0, run_contrib, su.run_sd.df))
+                        else:
+                            v_cell_err += rep_contrib
+                            if rep_contrib > 0:
+                                cell_err_terms.append((-1.0, rep_contrib, su.rep_sd.df))
 
                     var_si = max(ms_int - v_cell_err, 0.0)
                     if var_si > 0:
