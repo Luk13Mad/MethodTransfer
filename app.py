@@ -38,7 +38,6 @@ from src.data_ingestion import (
     log_sd_to_cv,
     melt_wide_to_long,
     pct_margin_to_log_bounds,
-    pool_variance_components,
 )
 from src.doe_generator import (
     build_sample_allocation_table,
@@ -383,7 +382,7 @@ def _configure_site_uncertainty(
     data_summary: DataEstimationSummary | None,
     ref_site: SiteUncertainty | None,
 ) -> SiteUncertainty:
-    """Interactive widget block to define uncertainty for one site (manual, data, pooled, or copied)."""
+    """Interactive widget block to define uncertainty for one site (manual, data, or copied)."""
     is_log = scale == "relative_log"
     sd_unit_label = "%CV" if is_log else "SD"
     default_run = 0.6 if is_log else 0.55
@@ -392,7 +391,6 @@ def _configure_site_uncertainty(
     modes = ["Manual (Mean / SD / df)"]
     if data_summary is not None and len(data_summary.sites) > 0:
         modes.append("From Uploaded Data")
-        modes.append("Mix: Pool Uploaded Data + Manual")
     if ref_site is not None:
         modes.append(f"Copy from {ref_site.site_name} (+ optional inflation)")
 
@@ -420,8 +418,17 @@ def _configure_site_uncertainty(
         key=f"site_mode_{site_index}",
     )
 
-    def _maybe_attach_opt_in_run_prior(su: SiteUncertainty, allow_opt_in: bool = True) -> SiteUncertainty:
-        if transfer_type != "three_way" or not allow_opt_in:
+    def _maybe_attach_opt_in_run_prior(
+        su: SiteUncertainty,
+        allow_opt_in: bool = True,
+        disabled_reason: str | None = None,
+    ) -> SiteUncertainty:
+        if transfer_type != "three_way":
+            return su
+        if not allow_opt_in:
+            su.use_informative_run_prior = False
+            if disabled_reason:
+                st.caption(disabled_reason)
             return su
         use_opt = st.checkbox(
             "Use Historical Between-Run SD as Informative Prior (InverseGamma)",
@@ -493,7 +500,7 @@ def _configure_site_uncertainty(
         )
 
     data_site_obj: SiteUncertainty | None = None
-    if mode in ("From Uploaded Data", "Mix: Pool Uploaded Data + Manual") and data_summary is not None:
+    if mode == "From Uploaded Data" and data_summary is not None:
         ds_options = list(data_summary.sites.keys())
         ds_idx = ds_options.index(matched_data_site) if matched_data_site in ds_options else 0
         chosen_ds = st.selectbox(
@@ -520,10 +527,17 @@ def _configure_site_uncertainty(
                 n_observations=data_site_obj.n_observations,
                 ip_df_override=data_site_obj.ip_df_override,
                 run_rep_confounded=data_site_obj.run_rep_confounded,
-            )
+            ),
+            allow_opt_in=not data_site_obj.run_rep_confounded,
+            disabled_reason=(
+                "Informative Between-Run prior unavailable: uploaded nested data has K=1 replicate per run "
+                "(between-run & repeatability confounded)."
+                if data_site_obj.run_rep_confounded
+                else None
+            ),
         )
 
-    # Manual or Pooled entry
+    # Manual entry
     input_style = st.radio(
         "Parameterization",
         options=["Split (Between-Run + Repeatability)", "Combined Intermediate Precision"],
@@ -534,13 +548,14 @@ def _configure_site_uncertainty(
     c_mean, c1, c2 = st.columns(3)
     mean_val = c_mean.number_input(
         "Expected Mean",
-        value=float(data_site_obj.mean) if data_site_obj else 100.0,
+        value=100.0,
         format="%.4g",
         key=f"site_mean_{site_index}",
     )
 
     manual_ip_df_override = None
-    if input_style.startswith("Split"):
+    is_combined_ip = not input_style.startswith("Split")
+    if not is_combined_ip:
         run_in = c1.number_input(
             f"Between-Run {sd_unit_label}",
             min_value=0.0,
@@ -631,37 +646,16 @@ def _configure_site_uncertainty(
             df=run_df_part,
             source="manual",
             notes=f"Derived from IP ({run_var_pct}% run share)",
+            df_is_synthetic=True,
         )
         manual_rep_vc = VarianceComponent(
             sd=ip_analysis * math.sqrt(1.0 - frac),
             df=rep_df_part,
             source="manual",
             notes=f"Derived from IP ({100 - run_var_pct}% rep share)",
+            df_is_synthetic=True,
         )
         manual_ip_df_override: float | None = float(ip_df)
-
-    if mode == "Mix: Pool Uploaded Data + Manual" and data_site_obj is not None:
-        run_sources = (
-            [data_site_obj.run_sd, manual_run_vc]
-            if data_site_obj.run_sd.source == "data"
-            else [manual_run_vc]
-        )
-        pooled_run = pool_variance_components(run_sources, source_label="pooled")
-        pooled_rep = pool_variance_components([data_site_obj.rep_sd, manual_rep_vc], source_label="pooled")
-        st.caption(
-            f"Pooled result → Run SD = {_analysis_scale_to_display(pooled_run.sd, scale)} (df={pooled_run.df:.1f}), "
-            f"Rep SD = {_analysis_scale_to_display(pooled_rep.sd, scale)} (df={pooled_rep.df:.1f})"
-        )
-        return _maybe_attach_opt_in_run_prior(
-            SiteUncertainty(
-                site_name=site_name,
-                mean=mean_val,
-                run_sd=pooled_run,
-                rep_sd=pooled_rep,
-                source="pooled",
-                n_observations=data_site_obj.n_observations,
-            )
-        )
 
     return _maybe_attach_opt_in_run_prior(
         SiteUncertainty(
@@ -671,7 +665,14 @@ def _configure_site_uncertainty(
             rep_sd=manual_rep_vc,
             source="manual",
             ip_df_override=manual_ip_df_override,
-        )
+        ),
+        allow_opt_in=not is_combined_ip,
+        disabled_reason=(
+            "Informative Between-Run prior disabled for Combined IP split "
+            "(switch Parameterization to Split to enter observed run-level SD & df)."
+            if is_combined_ip
+            else None
+        ),
     )
 
 
@@ -694,7 +695,7 @@ def _configure_shared_uncertainty(
         st.markdown("**Across-Item (Lot-to-Lot) Variability**")
         item_modes = ["Manual (SD / df)"]
         if has_data_item:
-            item_modes.extend(["From Uploaded Data", "Mix: Pool Uploaded Data + Manual"])
+            item_modes.append("From Uploaded Data")
         item_mode = st.selectbox(
             "Across-Item Source",
             options=item_modes,
@@ -729,25 +730,18 @@ def _configure_shared_uncertainty(
                 key="shared_item_df",
                 help="Degrees of freedom of the historical Across-Item SD estimate (typically number of lots − 1).",
             )
-            manual_item = VarianceComponent(
+            item_vc = VarianceComponent(
                 sd=_sd_input_value_to_analysis_scale(in_sd, scale),
                 df=float(in_df),
                 source="manual",
                 notes="Manual across-item SD",
             )
-            if item_mode.startswith("Mix") and data_summary is not None:
-                item_vc = pool_variance_components([data_summary.shared.item_sd, manual_item], source_label="pooled")
-                st.caption(
-                    f"Pooled: {_analysis_scale_to_display(item_vc.sd, scale)} (df = {item_vc.df:.1f})"
-                )
-            else:
-                item_vc = manual_item
 
     with c2:
         st.markdown("**Site × Item Interaction (Matrix Effect)**")
         si_modes = ["Manual (SD / df)"]
         if has_data_si:
-            si_modes.extend(["From Uploaded Data", "Mix: Pool Uploaded Data + Manual"])
+            si_modes.append("From Uploaded Data")
         si_mode = st.selectbox(
             "Site × Item Source",
             options=si_modes,
@@ -780,22 +774,12 @@ def _configure_shared_uncertainty(
                 key="shared_si_df",
                 help="Degrees of freedom of the historical Site × Item interaction SD estimate.",
             )
-            manual_si = VarianceComponent(
+            si_vc = VarianceComponent(
                 sd=_sd_input_value_to_analysis_scale(in_si_sd, scale),
                 df=float(in_si_df),
                 source="manual",
                 notes="Manual site×item interaction SD",
             )
-            if si_mode.startswith("Mix") and data_summary is not None:
-                si_vc = pool_variance_components(
-                    [data_summary.shared.site_by_item_sd, manual_si],
-                    source_label="pooled",
-                )
-                st.caption(
-                    f"Pooled: {_analysis_scale_to_display(si_vc.sd, scale)} (df = {si_vc.df:.1f})"
-                )
-            else:
-                si_vc = manual_si
 
     return SharedUncertainty(item_sd=item_vc, site_by_item_sd=si_vc)
 

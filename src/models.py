@@ -27,7 +27,7 @@ TransferType = Literal["two_way", "three_way"]
 RunStructure = Literal["crossed", "nested"]
 ScaleType = Literal["absolute", "relative_log"]
 ThreeWayComparisonMode = Literal["vs_reference", "all_pairwise"]
-SourceKind = Literal["manual", "data", "pooled", "copied"]
+SourceKind = Literal["manual", "data", "copied"]
 
 
 @dataclass
@@ -38,6 +38,7 @@ class VarianceComponent:
     df: float = 30.0
     source: SourceKind = "manual"
     notes: str = ""
+    df_is_synthetic: bool = False
 
     def validate(self, name: str) -> None:
         if self.sd < 0:
@@ -72,6 +73,8 @@ class SiteUncertainty:
     def effective_run_prior(self) -> tuple[float, float] | None:
         """Return explicit historical (sd, df) prior when opted in, else None (weakly informative)."""
         if not self.use_informative_run_prior:
+            return None
+        if self.run_sd.df_is_synthetic or self.run_rep_confounded:
             return None
         sd = (
             float(self.prior_run_sd)

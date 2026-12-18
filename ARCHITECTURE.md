@@ -33,7 +33,7 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 |---|---|---|
 | Domain schemas & JSON persistence | `src/models.py` (`TransferPlan`, `DesignSpec`, `EquivalenceCriteria`, `SiteUncertainty`) | Single source of truth for plan/design dataclasses and JSON persistence. |
 | Scale conversions (`%CV ↔ log_sd`, `% margin ↔ log bounds`) | `src/data_ingestion.py` (`cv_to_log_sd`, `log_sd_to_cv`, `pct_margin_to_log_bounds`) | Never reimplement $\sqrt{\ln(1+\text{CV}^2)}$ or ratio-to-log formulas elsewhere. |
-| Variance pooling (df-weighted SS) | `src/data_ingestion.py` (`pool_variance_components`) | Reuse directly for any multi-source variance combination. |
+| Data-to-data variance pooling (df-weighted SS) | `src/data_ingestion.py` (`pool_variance_components`) | Used for combining independent uploaded data variance components; rejects `df_is_synthetic=True`. |
 | Balanced paired contrast variance | `_pairwise_contrast_variance_batch` in `src/power_analysis.py` | Exact closed-form balanced paired contrast variance. |
 | Burdick–Graybill MLS precision test | `compute_mls_variance_ratio_ucb_sq` & `compute_mls_precision_test` in `src/power_analysis.py` | Shared by Tab 2 precision power and Tab 4 `TwoWayTOSTEvaluator`. |
 | Run-sheet & Evaluation column contract | `("site", "item_id", "run_id", "replicate", "observed_value")` + Excel sheet `"Master_Run_Sheet"` | Owned jointly by `src/doe_generator.py`, `src/evaluation/reporting.py`, and `REQUIRED_COLUMNS` in `tost.py`/`bayesian_lmm.py`. Never rename one without updating all four. |

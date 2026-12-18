@@ -648,3 +648,127 @@ def test_three_way_precision_corner_cases():
     }
     r_i1_r2 = analyze_power(s_i1_r2, sh0, c_prec, DesignSpec(1, 2, 1, "crossed"))
     assert not any("Precision comparability blocked" in n for n in r_i1_r2.notes)
+
+
+def test_shifted_tig_proposal_normalization_and_large_design_snis_ess():
+    """Verify exact density normalization of _sample_shifted_tig_or_hst_mixture and healthy SNIS ESS without precision bias."""
+    import numpy as np
+
+    from src.power_analysis import (
+        _half_student_t_logpdf_sd,
+        _sample_shifted_tig_or_hst_mixture,
+        _simulate_three_way_bayesian_lmm_trials,
+    )
+
+    # 1. Exact density normalization: E_q[p_target(v) / q(v | v_base)] == 1.0
+    rng = np.random.default_rng(123)
+    vs, lqs = _sample_shifted_tig_or_hst_mixture(
+        rng=rng,
+        ss=np.full(40, 20.0),
+        df_eff=7.0,
+        m_mult=18.0,
+        v_base=np.full((40, 2048), 0.09),
+        sc_loc=np.full(40, 0.4),
+        sc_wide=np.full(40, 0.8),
+        prior_scale=1.0,
+    )
+    lp_target = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, 1.0) - np.log(2.0 * np.sqrt(vs))
+    z_est = float(np.mean(np.exp(lp_target - lqs)))
+    assert math.isclose(z_est, 1.0, abs_tol=0.03)
+
+    # 2. Moderate/large crossed and nested designs maintain med_ess >= 100 / 512 and unbiased precision power
+    sites_pos = list(_make_sites(3, run_sd=0.4, rep_sd=0.3, df=20.0).values())
+    sh_si = SharedUncertainty(VarianceComponent(1.0, 10.0), VarianceComponent(0.2, 10.0))
+    crit = EquivalenceCriteria(
+        transfer_type="three_way",
+        lower_margin=-1.0,
+        upper_margin=1.0,
+        include_precision_check=True,
+        max_sd_ratio=1.5,
+        n_mc_sims=600,
+        random_seed=42,
+    )
+    for design in (
+        DesignSpec(6, 6, 3, "crossed"),
+        DesignSpec(10, 8, 3, "crossed"),
+        DesignSpec(12, 10, 4, "crossed"),
+        DesignSpec(8, 4, 2, "nested"),
+    ):
+        pwr512, _, prec512, _, ess512 = _simulate_three_way_bayesian_lmm_trials(
+            sites_pos, sh_si, crit, design, 0.0, 0.0, 600, 42, q_draws=512
+        )
+        assert ess512 >= 100.0
+        if design.n_items >= 10:
+            pwr4096, _, prec4096, _, _ = _simulate_three_way_bayesian_lmm_trials(
+                sites_pos, sh_si, crit, design, 0.0, 0.0, 600, 42, q_draws=4096
+            )
+            assert abs(pwr512 - pwr4096) < 0.02
+            assert prec512 is not None and prec4096 is not None
+            assert abs(prec512 - prec4096) < 0.02
+
+    # 3. Zero-variance boundary cases remain well-behaved with healthy ESS
+    sites_zero = list(_make_sites(3, run_sd=0.0, rep_sd=0.3, df=20.0).values())
+    sh_zero = SharedUncertainty(VarianceComponent(1.0, 10.0), VarianceComponent(0.0, 10.0))
+    _, _, prec_z, _, ess_z = _simulate_three_way_bayesian_lmm_trials(
+        sites_zero, sh_zero, crit, DesignSpec(6, 6, 3, "crossed"), 0.0, 0.0, 300, 42
+    )
+    assert prec_z is not None and prec_z > 0.80
+    assert ess_z >= 50.0
+
+
+def test_synthetic_df_and_confounded_runs_blocked_from_informative_prior_and_roundtrip():
+    """Synthetic Combined-IP splits and confounded K=1 runs must never feed into 3-way InverseGamma priors."""
+    from src.models import TransferPlan
+
+    su_synth = SiteUncertainty(
+        site_name="Site A",
+        mean=100.0,
+        run_sd=VarianceComponent(sd=0.5, df=7.5, df_is_synthetic=True),
+        rep_sd=VarianceComponent(sd=0.5, df=7.5, df_is_synthetic=True),
+        ip_df_override=15.0,
+        use_informative_run_prior=True,
+        prior_run_sd=0.5,
+        prior_run_df=7.5,
+    )
+    assert su_synth.effective_run_prior() is None
+
+    su_conf = SiteUncertainty(
+        site_name="Site B",
+        mean=100.0,
+        run_sd=VarianceComponent(sd=0.4, df=10.0),
+        rep_sd=VarianceComponent(sd=0.4, df=10.0),
+        use_informative_run_prior=True,
+        prior_run_sd=0.4,
+        prior_run_df=10.0,
+        run_rep_confounded=True,
+    )
+    assert su_conf.effective_run_prior() is None
+
+    # 3-way crossed R=1 with synthetic Combined-IP split must be blocked as unidentifiable (power == 0.0)
+    sites_r1 = {
+        "Site A": su_synth,
+        "Site B": SiteUncertainty("Site B", 100.0, VarianceComponent(0.5, 7.5, df_is_synthetic=True), VarianceComponent(0.5, 7.5, df_is_synthetic=True)),
+        "Site C": SiteUncertainty("Site C", 100.0, VarianceComponent(0.5, 7.5, df_is_synthetic=True), VarianceComponent(0.5, 7.5, df_is_synthetic=True)),
+    }
+    sh0 = SharedUncertainty(VarianceComponent(1.0, 20.0), VarianceComponent(0.0, 20.0))
+    crit = EquivalenceCriteria(transfer_type="three_way", lower_margin=-2.0, upper_margin=2.0)
+    design_r1 = DesignSpec(3, 1, 2, "crossed")
+    res_r1 = analyze_power(sites_r1, sh0, crit, design_r1)
+    assert res_r1.conditional_power == 0.0
+    assert any("Unidentifiable" in n for n in res_r1.notes)
+
+    # JSON round-trip preserves df_is_synthetic=True
+    plan = TransferPlan.create(
+        title="Roundtrip",
+        method_name="Assay",
+        analyte_unit="%",
+        transfer_type="three_way",
+        sites=sites_r1,
+        shared_uncertainty=sh0,
+        criteria=crit,
+        design=design_r1,
+    )
+    restored = TransferPlan.from_json(plan.to_json())
+    assert restored.sites["Site A"].run_sd.df_is_synthetic is True
+    assert restored.sites["Site A"].rep_sd.df_is_synthetic is True
+    assert restored.sites["Site A"].effective_run_prior() is None

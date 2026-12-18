@@ -1065,6 +1065,128 @@ def _invgamma_logpdf(x: np.ndarray, alpha: float | np.ndarray, beta: float | np.
     return alpha * np.log(beta) - special.gammaln(alpha) - (alpha + 1.0) * np.log(x) - beta / x
 
 
+def _sample_shifted_tig_or_hst_mixture(
+    rng: np.random.Generator,
+    ss: np.ndarray,
+    df_eff: float,
+    m_mult: float,
+    v_base: np.ndarray,
+    sc_loc: np.ndarray,
+    sc_wide: np.ndarray,
+    prior_scale: float,
+    var_floor: float = 1e-18,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample positive variance component v > 0 with likelihood on lambda = m_mult * v + v_base.
+
+    Uses a conditional truncated InverseGamma(a, b) on lambda > v_base mixed with defensive
+    Half-t_4 components when df_eff >= 2 and truncation mass >= 0.05, falling back cleanly
+    to the 3-component Half-t_4 mixture otherwise.
+    """
+    shape = v_base.shape
+
+    def _fallback_hst() -> tuple[np.ndarray, np.ndarray]:
+        w1_fb, w2_fb, w3_fb = (0.50, 0.25, 0.25) if df_eff <= 2.0 else (0.75, 0.15, 0.10)
+        u_mix = rng.uniform(size=shape)
+        sc_pick = np.where(
+            u_mix < w1_fb,
+            sc_loc[:, None],
+            np.where(u_mix < (w1_fb + w2_fb), sc_wide[:, None], prior_scale),
+        )
+        chi = rng.chisquare(4.0, size=shape)
+        z_norm = np.abs(rng.normal(size=shape))
+        sd_hst = np.maximum(sc_pick * z_norm / np.sqrt(chi / 4.0), 1e-12)
+        vs = np.maximum(sd_hst ** 2, var_floor)
+        sv = np.sqrt(vs)
+        log_jac = np.log(2.0 * sv)
+        lp_loc = _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - log_jac
+        lp_wide = _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - log_jac
+        lp_pri = _half_student_t_logpdf_sd(sv, 4.0, prior_scale) - log_jac
+        lqs = np.logaddexp(
+            np.logaddexp(math.log(w1_fb) + lp_loc, math.log(w2_fb) + lp_wide),
+            math.log(w3_fb) + lp_pri,
+        )
+        return vs, lqs
+
+    if df_eff < 2.0:
+        return _fallback_hst()
+
+    ss_2d = np.maximum(ss[:, None], 1e-18)
+    v_base_safe = np.maximum(v_base, var_floor)
+    a = max(0.45 * df_eff - 0.5, 0.75)
+    b = 0.45 * ss_2d
+    z_max = b / v_base_safe
+    p_trunc = special.gammainc(a, z_max)
+    use_ig = p_trunc >= 0.05
+    if not np.any(use_ig):
+        return _fallback_hst()
+
+    if df_eff >= 4.0:
+        w1_ig, w2_ig, w3_ig = 0.75, 0.15, 0.10
+    else:
+        w1_ig, w2_ig, w3_ig = 0.60, 0.25, 0.15
+    w1_fb, w2_fb, w3_fb = 0.75, 0.15, 0.10
+
+    u_mix = rng.uniform(size=shape)
+    need_ig = use_ig & (u_mix < w1_ig)
+    vs = np.empty(shape, dtype=float)
+
+    n_ig = int(np.sum(need_ig))
+    if n_ig > 0:
+        g_draw = rng.gamma(a, scale=1.0, size=n_ig)
+        z_ig = z_max[need_ig]
+        rej = g_draw >= z_ig
+        if np.any(rej):
+            u_rej = rng.uniform(1e-12, 1.0 - 1e-12, size=int(np.sum(rej)))
+            p_rej = np.clip(u_rej * p_trunc[need_ig][rej], 1e-15, 1.0 - 1e-15)
+            g_draw[rej] = special.gammaincinv(a, p_rej)
+        b_ig = np.broadcast_to(b, shape)[need_ig]
+        vb_ig = v_base_safe[need_ig]
+        lam_draw = b_ig / np.maximum(g_draw, 1e-30)
+        vs[need_ig] = np.maximum((lam_draw - vb_ig) / m_mult, var_floor)
+
+    need_hst = ~need_ig
+    n_hst = int(np.sum(need_hst))
+    if n_hst > 0:
+        all_use_ig = bool(np.all(use_ig))
+        if all_use_ig:
+            sc_hst = np.where(u_mix[need_hst] < (w1_ig + w2_ig), np.broadcast_to(sc_loc[:, None], shape)[need_hst], prior_scale)
+        else:
+            sc_pick_fb = np.where(
+                u_mix < w1_fb,
+                sc_loc[:, None],
+                np.where(u_mix < (w1_fb + w2_fb), sc_wide[:, None], prior_scale),
+            )
+            sc_pick_ig_tail = np.where(u_mix < (w1_ig + w2_ig), sc_loc[:, None], prior_scale)
+            sc_hst = np.where(use_ig, sc_pick_ig_tail, sc_pick_fb)[need_hst]
+        chi = rng.chisquare(4.0, size=n_hst)
+        z_norm = np.abs(rng.normal(size=n_hst))
+        sd_hst = np.maximum(sc_hst * z_norm / np.sqrt(chi / 4.0), 1e-12)
+        vs[need_hst] = np.maximum(sd_hst ** 2, var_floor)
+
+    sv = np.sqrt(vs)
+    log_jac = np.log(2.0 * sv)
+    lp_loc = _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - log_jac
+    lp_pri = _half_student_t_logpdf_sd(sv, 4.0, prior_scale) - log_jac
+
+    lam_v = m_mult * vs + v_base_safe
+    p_tr_safe = np.maximum(p_trunc, 1e-15)
+    lp_ig = math.log(m_mult) + _invgamma_logpdf(lam_v, a, b) - np.log(p_tr_safe)
+    lq_ig = np.logaddexp(
+        np.logaddexp(math.log(w1_ig) + lp_ig, math.log(w2_ig) + lp_loc),
+        math.log(w3_ig) + lp_pri,
+    )
+    if bool(np.all(use_ig)):
+        return vs, lq_ig
+
+    lp_wide = _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - log_jac
+    lq_fb = np.logaddexp(
+        np.logaddexp(math.log(w1_fb) + lp_loc, math.log(w2_fb) + lp_wide),
+        math.log(w3_fb) + lp_pri,
+    )
+    lqs = np.where(use_ig, lq_ig, lq_fb)
+    return vs, lqs
+
+
 def _simulate_three_way_bayesian_lmm_trials(
     sites_list: list[SiteUncertainty],
     shared: SharedUncertainty,
@@ -1074,6 +1196,7 @@ def _simulate_three_way_bayesian_lmm_trials(
     bias_c: float,
     n_sims: int,
     seed: int,
+    q_draws: int = 512,
 ) -> tuple[float, dict[str, float], float | None, float, float]:
     """Vectorized sufficient-statistic Bayesian SNIS simulation matching Tab 4 PyMC 1-to-1."""
     rng = np.random.default_rng(seed)
@@ -1180,7 +1303,6 @@ def _simulate_three_way_bayesian_lmm_trials(
         or prior_dominated_rec_prec
     )
 
-    q_draws = 512
     batch_size = 250
     pass_ba = np.zeros(n_sims, dtype=bool)
     pass_ca = np.zeros(n_sims, dtype=bool)
@@ -1204,16 +1326,16 @@ def _simulate_three_way_bayesian_lmm_trials(
     r_max = criteria.max_sd_ratio
     var_floor = 1e-18
 
-    for start in range(0, n_sims, batch_size):
-        end = min(start + batch_size, n_sims)
-        bs = end - start
-        d_b = deltas[start:end]
-        sr_b = ss_rep[start:end]
-        sn_b = ss_run[start:end]
-        w_b = w_si[start:end]
-
-        v_rep_prop = np.zeros((bs, q_draws, 3), dtype=float)
-        log_q_rep = np.zeros((bs, q_draws, 3), dtype=float)
+    def _eval_batch(
+        d_b: np.ndarray,
+        sr_b: np.ndarray,
+        sn_b: np.ndarray,
+        w_b: np.ndarray,
+        q_size: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        bs_cur = len(d_b)
+        v_rep_prop = np.zeros((bs_cur, q_size, 3), dtype=float)
+        log_q_rep = np.zeros((bs_cur, q_size, 3), dtype=float)
         for s in range(3):
             if df_rep > 0 or single_obs_per_run:
                 ss_eff = sr_b[:, s] if df_rep > 0 else sn_b[:, s]
@@ -1229,15 +1351,20 @@ def _simulate_three_way_bayesian_lmm_trials(
                     a1 = max(0.5 * df_eff, 0.75)
                     b1 = np.maximum(0.5 * ss_eff, 1e-18)
                     nu_mid = 2.0
+                elif df_eff >= 10.0:
+                    w1, w2, w3 = 0.90, 0.06, 0.04
+                    a1 = max(0.45 * df_eff - 0.5, 1.2)
+                    b1 = np.maximum(0.45 * ss_eff, 1e-18)
+                    nu_mid = 3.0
                 else:
                     w1, w2, w3 = 0.85, 0.10, 0.05
                     a1 = max(0.45 * df_eff, 1.2)
                     b1 = np.maximum(0.45 * ss_eff, 1e-18)
                     nu_mid = 3.0
-                u_rep = rng.uniform(size=(bs, q_draws))
-                v1 = _sample_invgamma(a1, b1[:, None], (bs, q_draws))
-                v2 = np.maximum(_sample_hst(nu_mid, sc_mid[:, None], (bs, q_draws)), 1e-12) ** 2
-                v3 = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-12) ** 2
+                u_rep = rng.uniform(size=(bs_cur, q_size))
+                v1 = _sample_invgamma(a1, b1[:, None], (bs_cur, q_size))
+                v2 = np.maximum(_sample_hst(nu_mid, sc_mid[:, None], (bs_cur, q_size)), 1e-12) ** 2
+                v3 = np.maximum(_sample_hst(4.0, within_prior_scale, (bs_cur, q_size)), 1e-12) ** 2
                 vs = np.where(u_rep < w1, v1, np.where(u_rep < (w1 + w2), v2, v3))
                 vs = np.maximum(vs, var_floor)
                 sv = np.sqrt(vs)
@@ -1250,26 +1377,26 @@ def _simulate_three_way_bayesian_lmm_trials(
                 avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
                 a1 = max(0.45 * df_w, 1.2)
                 b1 = np.maximum(a1 * avg_w, 1e-18)
-                mf = rng.uniform(size=(bs, q_draws)) < 0.92
-                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-12)
-                vs = np.where(mf, _sample_invgamma(a1, b1[:, None], (bs, q_draws)), sd_p ** 2)
+                mf = rng.uniform(size=(bs_cur, q_size)) < 0.92
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs_cur, q_size)), 1e-12)
+                vs = np.where(mf, _sample_invgamma(a1, b1[:, None], (bs_cur, q_size)), sd_p ** 2)
                 vs = np.maximum(vs, var_floor)
                 lp1 = math.log(0.92) + _invgamma_logpdf(vs, a1, b1[:, None])
                 lp2 = math.log(0.08) + _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
                 lqs = np.logaddexp(lp1, lp2)
             else:
-                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs, q_draws)), 1e-12)
+                sd_p = np.maximum(_sample_hst(4.0, within_prior_scale, (bs_cur, q_size)), 1e-12)
                 vs = np.maximum(sd_p ** 2, var_floor)
                 lqs = _half_student_t_logpdf_sd(np.sqrt(vs), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vs))
             v_rep_prop[:, :, s] = vs
             log_q_rep[:, :, s] = lqs
 
-        v_run_prop = np.zeros((bs, q_draws, 3), dtype=float)
-        log_q_run = np.zeros((bs, q_draws, 3), dtype=float)
+        v_run_prop = np.zeros((bs_cur, q_size, 3), dtype=float)
+        log_q_run = np.zeros((bs_cur, q_size, 3), dtype=float)
         for s in range(3):
             if has_run_in_mod:
                 if df_run > 0:
-                    rep_est = (sr_b[:, s] / df_rep) if df_rep > 0 else np.zeros(bs)
+                    rep_est = (sr_b[:, s] / df_rep) if df_rep > 0 else np.zeros(bs_cur)
                     v_run_est = np.maximum((sn_b[:, s] / df_run - rep_est) / m_run, 0.0)
                     if use_hist_run[s]:
                         au = 0.5 * (nu_run_prior[s] + 0.85 * df_run)
@@ -1278,11 +1405,11 @@ def _simulate_three_way_bayesian_lmm_trials(
                             1e-18,
                         )
                         b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
-                        mf = rng.uniform(size=(bs, q_draws)) < 0.92
+                        mf = rng.uniform(size=(bs_cur, q_size)) < 0.92
                         vs = np.where(
                             mf,
-                            _sample_invgamma(au, bu[:, None], (bs, q_draws)),
-                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
+                            _sample_invgamma(au, bu[:, None], (bs_cur, q_size)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs_cur, q_size)),
                         )
                         vs = np.maximum(vs, var_floor)
                         lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
@@ -1297,20 +1424,17 @@ def _simulate_three_way_bayesian_lmm_trials(
                             np.maximum(np.sqrt(sc_loc * within_prior_scale), 3.5 * sc_loc),
                             within_prior_scale,
                         )
-                        w1, w2, w3 = (0.50, 0.25, 0.25) if df_run <= 2.0 else (0.75, 0.15, 0.10)
-                        u_mix = rng.uniform(size=(bs, q_draws))
-                        sc_pick = np.where(
-                            u_mix < w1,
-                            sc_loc[:, None],
-                            np.where(u_mix < (w1 + w2), sc_wide[:, None], within_prior_scale),
+                        vs, lqs = _sample_shifted_tig_or_hst_mixture(
+                            rng=rng,
+                            ss=sn_b[:, s],
+                            df_eff=df_run,
+                            m_mult=m_run,
+                            v_base=v_rep_prop[:, :, s],
+                            sc_loc=sc_loc,
+                            sc_wide=sc_wide,
+                            prior_scale=within_prior_scale,
+                            var_floor=var_floor,
                         )
-                        sd_r = np.maximum(_sample_hst(4.0, sc_pick, (bs, q_draws)), 1e-12)
-                        vs = np.maximum(sd_r ** 2, var_floor)
-                        sv = np.sqrt(vs)
-                        lp1 = math.log(w1) + _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - np.log(2.0 * sv)
-                        lp2 = math.log(w2) + _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - np.log(2.0 * sv)
-                        lp3 = math.log(w3) + _half_student_t_logpdf_sd(sv, 4.0, within_prior_scale) - np.log(2.0 * sv)
-                        lqs = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
                 else:
                     # Nested R=1, K>=2: run_var informed by w_si (df = ni-1) + prior
                     df_w = max(ni - 1, 1)
@@ -1324,11 +1448,11 @@ def _simulate_three_way_bayesian_lmm_trials(
                             1e-18,
                         )
                         b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
-                        mf = rng.uniform(size=(bs, q_draws)) < 0.92
+                        mf = rng.uniform(size=(bs_cur, q_size)) < 0.92
                         vs = np.where(
                             mf,
-                            _sample_invgamma(au, bu[:, None], (bs, q_draws)),
-                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
+                            _sample_invgamma(au, bu[:, None], (bs_cur, q_size)),
+                            _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs_cur, q_size)),
                         )
                         vs = np.maximum(vs, var_floor)
                         lp1 = math.log(0.92) + _invgamma_logpdf(vs, au, bu[:, None])
@@ -1343,26 +1467,30 @@ def _simulate_three_way_bayesian_lmm_trials(
                             np.maximum(np.sqrt(sc_loc * within_prior_scale), 3.5 * sc_loc),
                             within_prior_scale,
                         )
-                        w1, w2, w3 = (0.50, 0.25, 0.25) if float(df_w) <= 2.0 else (0.75, 0.15, 0.10)
-                        u_mix = rng.uniform(size=(bs, q_draws))
-                        sc_pick = np.where(
-                            u_mix < w1,
-                            sc_loc[:, None],
-                            np.where(u_mix < (w1 + w2), sc_wide[:, None], within_prior_scale),
+                        if s == 0:
+                            c_raw = w_b[:, 0, 1] / float(df_w)
+                        elif s == 1:
+                            c_raw = (w_b[:, 0, 0] - w_b[:, 0, 1]) / float(df_w)
+                        else:
+                            c_raw = (w_b[:, 1, 1] - w_b[:, 0, 1]) / float(df_w)
+                        ss_c = np.maximum(c_raw, 0.25 * avg_w) * float(df_w)
+                        vs, lqs = _sample_shifted_tig_or_hst_mixture(
+                            rng=rng,
+                            ss=ss_c,
+                            df_eff=float(df_w),
+                            m_mult=1.0,
+                            v_base=v_rep_prop[:, :, s] / float(nk),
+                            sc_loc=sc_loc,
+                            sc_wide=sc_wide,
+                            prior_scale=within_prior_scale,
+                            var_floor=var_floor,
                         )
-                        sd_r = np.maximum(_sample_hst(4.0, sc_pick, (bs, q_draws)), 1e-12)
-                        vs = np.maximum(sd_r ** 2, var_floor)
-                        sv = np.sqrt(vs)
-                        lp1 = math.log(w1) + _half_student_t_logpdf_sd(sv, 4.0, sc_loc[:, None]) - np.log(2.0 * sv)
-                        lp2 = math.log(w2) + _half_student_t_logpdf_sd(sv, 4.0, sc_wide[:, None]) - np.log(2.0 * sv)
-                        lp3 = math.log(w3) + _half_student_t_logpdf_sd(sv, 4.0, within_prior_scale) - np.log(2.0 * sv)
-                        lqs = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
                 v_run_prop[:, :, s] = vs
                 log_q_run[:, :, s] = lqs
             elif design.run_structure == "crossed" and nr == 1 and opt_in_priors[s] is not None:
                 b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                 vs = np.maximum(
-                    _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs, q_draws)),
+                    _sample_invgamma(0.5 * nu_run_prior[s], b_prior, (bs_cur, q_size)),
                     var_floor,
                 )
                 v_run_prop[:, :, s] = vs
@@ -1371,7 +1499,7 @@ def _simulate_three_way_bayesian_lmm_trials(
         if has_si_re:
             df_w = float(ni - 1)
             avg_w = (w_b[:, 0, 0] + w_b[:, 1, 1]) / (4.0 * df_w)
-            rep_cell = (np.mean(sr_b, axis=1) / max(df_rep, 1.0)) / float(nr * nk) if df_rep > 0 else np.zeros(bs)
+            rep_cell = (np.mean(sr_b, axis=1) / max(df_rep, 1.0)) / float(nr * nk) if df_rep > 0 else np.zeros(bs_cur)
             sc_si_loc = np.minimum(
                 np.maximum(1.2 * np.sqrt(np.maximum(avg_w, rep_cell) + 1e-18), 1e-7),
                 within_prior_scale,
@@ -1380,26 +1508,29 @@ def _simulate_three_way_bayesian_lmm_trials(
                 np.maximum(np.sqrt(sc_si_loc * within_prior_scale), 3.5 * sc_si_loc),
                 within_prior_scale,
             )
-            w1, w2, w3 = (0.50, 0.25, 0.25) if df_w <= 2.0 else (0.75, 0.15, 0.10)
-            u_mix_si = rng.uniform(size=(bs, q_draws))
-            sc_si_pick = np.where(
-                u_mix_si < w1,
-                sc_si_loc[:, None],
-                np.where(u_mix_si < (w1 + w2), sc_si_wide[:, None], within_prior_scale),
+            if design.run_structure == "crossed":
+                r_bar = np.mean(v_rep_prop, axis=2) / float(nr * nk)
+            else:
+                r_bar = np.mean(v_run_prop, axis=2) / float(nr) + np.mean(v_rep_prop, axis=2) / float(nr * nk)
+            ss_int = (2.0 / 3.0) * np.maximum(w_b[:, 0, 0] + w_b[:, 1, 1] - w_b[:, 0, 1], 1e-18)
+            df_int = 2.0 * float(ni - 1)
+            v_si_prop, log_q_si = _sample_shifted_tig_or_hst_mixture(
+                rng=rng,
+                ss=ss_int,
+                df_eff=df_int,
+                m_mult=1.0,
+                v_base=r_bar,
+                sc_loc=sc_si_loc,
+                sc_wide=sc_si_wide,
+                prior_scale=within_prior_scale,
+                var_floor=var_floor,
             )
-            sd_si = np.maximum(_sample_hst(4.0, sc_si_pick, (bs, q_draws)), 1e-12)
-            v_si_prop = np.maximum(sd_si ** 2, var_floor)
-            sv_si = np.sqrt(v_si_prop)
-            lp1 = math.log(w1) + _half_student_t_logpdf_sd(sv_si, 4.0, sc_si_loc[:, None]) - np.log(2.0 * sv_si)
-            lp2 = math.log(w2) + _half_student_t_logpdf_sd(sv_si, 4.0, sc_si_wide[:, None]) - np.log(2.0 * sv_si)
-            lp3 = math.log(w3) + _half_student_t_logpdf_sd(sv_si, 4.0, within_prior_scale) - np.log(2.0 * sv_si)
-            log_q_si = np.logaddexp(np.logaddexp(lp1, lp2), lp3)
         else:
-            v_si_prop = np.zeros((bs, q_draws), dtype=float)
-            log_q_si = np.zeros((bs, q_draws), dtype=float)
+            v_si_prop = np.zeros((bs_cur, q_size), dtype=float)
+            log_q_si = np.zeros((bs_cur, q_size), dtype=float)
 
         # Log target = log prior + log likelihood(SS_rep, SS_run, W_si, marginal delta)
-        log_target = np.zeros((bs, q_draws), dtype=float)
+        log_target = np.zeros((bs_cur, q_size), dtype=float)
         for s in range(3):
             vr = v_rep_prop[:, :, s]
             log_target += _half_student_t_logpdf_sd(np.sqrt(vr), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vr))
@@ -1471,7 +1602,7 @@ def _simulate_three_way_bayesian_lmm_trials(
         lw -= np.max(lw, axis=1, keepdims=True)
         w = np.exp(lw)
         w /= np.sum(w, axis=1, keepdims=True)
-        ess_all[start:end] = 1.0 / np.maximum(np.sum(w ** 2, axis=1), 1e-30)
+        ess_b = 1.0 / np.maximum(np.sum(w ** 2, axis=1), 1e-30)
 
         # Conditional posterior (delta_BA, delta_CA) | delta_hat, theta
         det_sm = np.maximum(sm11 * sm22 - sm12 ** 2, 1e-36)
@@ -1488,21 +1619,50 @@ def _simulate_three_way_bayesian_lmm_trials(
         sd_ca = np.sqrt(np.maximum(pv22, 1e-18))
         sd_cb = np.sqrt(np.maximum(pv11 + pv22 - 2.0 * pv12, 1e-18))
 
-        pr_ba = np.sum(w * (stats.norm.cdf((U - mu_ba) / sd_ba) - stats.norm.cdf((L - mu_ba) / sd_ba)), axis=1)
-        pr_ca = np.sum(w * (stats.norm.cdf((U - mu_ca) / sd_ca) - stats.norm.cdf((L - mu_ca) / sd_ca)), axis=1)
-        pr_cb = np.sum(w * (stats.norm.cdf((U - mu_cb) / sd_cb) - stats.norm.cdf((L - mu_cb) / sd_cb)), axis=1)
+        pr_ba = np.sum(w * (special.ndtr((U - mu_ba) / sd_ba) - special.ndtr((L - mu_ba) / sd_ba)), axis=1)
+        pr_ca = np.sum(w * (special.ndtr((U - mu_ca) / sd_ca) - special.ndtr((L - mu_ca) / sd_ca)), axis=1)
+        pr_cb = np.sum(w * (special.ndtr((U - mu_cb) / sd_cb) - special.ndtr((L - mu_cb) / sd_cb)), axis=1)
 
-        pass_ba[start:end] = pr_ba >= thresh
-        pass_ca[start:end] = pr_ca >= thresh
-        pass_cb[start:end] = pr_cb >= thresh
+        p_ba = pr_ba >= thresh
+        p_ca = pr_ca >= thresh
+        p_cb = pr_cb >= thresh
 
+        p_prec = np.zeros(bs_cur, dtype=bool)
         if criteria.include_precision_check and prec_identifiable_3way:
             ip_a = np.sqrt(v_run_prop[:, :, 0] + v_rep_prop[:, :, 0])
             ip_b = np.sqrt(v_run_prop[:, :, 1] + v_rep_prop[:, :, 1])
             ip_c = np.sqrt(v_run_prop[:, :, 2] + v_rep_prop[:, :, 2])
             p_prec_ba = np.sum(w * ((ip_b / ip_a) < r_max), axis=1)
             p_prec_ca = np.sum(w * ((ip_c / ip_a) < r_max), axis=1)
-            pass_prec[start:end] = (p_prec_ba >= prec_thresh) & (p_prec_ca >= prec_thresh)
+            p_prec = (p_prec_ba >= prec_thresh) & (p_prec_ca >= prec_thresh)
+
+        return p_ba, p_ca, p_cb, p_prec, ess_b
+
+    for start in range(0, n_sims, batch_size):
+        end = min(start + batch_size, n_sims)
+        d_b = deltas[start:end]
+        sr_b = ss_rep[start:end]
+        sn_b = ss_run[start:end]
+        w_b = w_si[start:end]
+
+        p_ba, p_ca, p_cb, p_prec, ess_b = _eval_batch(d_b, sr_b, sn_b, w_b, q_draws)
+        if q_draws < 2048:
+            low_idx = np.flatnonzero(ess_b < 40.0)
+            if len(low_idx) > 0:
+                p_ba_r, p_ca_r, p_cb_r, p_prec_r, ess_r = _eval_batch(
+                    d_b[low_idx], sr_b[low_idx], sn_b[low_idx], w_b[low_idx], 2048
+                )
+                p_ba[low_idx] = p_ba_r
+                p_ca[low_idx] = p_ca_r
+                p_cb[low_idx] = p_cb_r
+                p_prec[low_idx] = p_prec_r
+                ess_b[low_idx] = ess_r
+
+        pass_ba[start:end] = p_ba
+        pass_ca[start:end] = p_ca
+        pass_cb[start:end] = p_cb
+        pass_prec[start:end] = p_prec
+        ess_all[start:end] = ess_b
 
     if criteria.three_way_mode == "all_pairwise":
         pass_mean = pass_ba & pass_ca & pass_cb
@@ -1534,6 +1694,7 @@ def analyze_three_way_power(
     shared: SharedUncertainty,
     criteria: EquivalenceCriteria,
     design: DesignSpec,
+    compute_boundary_rate: bool = True,
 ) -> PowerResult:
     """Compute mean equivalence power and operating characteristics for 3-way Bayesian LMM."""
     site_names = list(sites.keys())
@@ -1702,7 +1863,7 @@ def analyze_three_way_power(
             f"exceeds experimental run df ({df_run_prec:.0f}); receiving-site precision cannot be certified by a prior."
         )
 
-    cond_mean_pwr, per_comp_out, prec_out, joint_out, _ = _simulate_three_way_bayesian_lmm_trials(
+    cond_mean_pwr, per_comp_out, prec_out, joint_out, med_ess = _simulate_three_way_bayesian_lmm_trials(
         sites_list=sites_list,
         shared=shared,
         criteria=criteria,
@@ -1712,54 +1873,61 @@ def analyze_three_way_power(
         n_sims=criteria.n_mc_sims,
         seed=criteria.random_seed,
     )
+    if med_ess < 50.0:
+        notes.append(
+            f"Warning: 3-way SNIS median effective sample size was low ({med_ess:.1f}); "
+            "verify this design in Tab 4 PyMC."
+        )
 
     # Evaluate worst-case null boundary false equivalence rate across distinct boundary faces
-    L_m, U_m = criteria.lower_margin, criteria.upper_margin
-    sym_margins = math.isclose(abs(L_m), abs(U_m), rel_tol=1e-6, abs_tol=1e-9)
-    sym_bc = (
-        math.isclose(site_b.run_sd.sd, site_c.run_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
-        and math.isclose(site_b.rep_sd.sd, site_c.rep_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
-        and (site_b.effective_run_prior() == site_c.effective_run_prior())
-    )
-    if criteria.three_way_mode == "all_pairwise":
-        c_mid_u = 0.5 * (max(L_m, U_m + L_m) + U_m)
-        c_mid_l = 0.5 * (L_m + min(U_m, U_m + L_m))
-        b_cb_u = 0.5 * (max(L_m, L_m - U_m) + min(U_m, 0.0))
-        b_cb_l = 0.5 * (max(L_m, 0.0) + min(U_m, U_m - L_m))
-        boundary_vertices: list[tuple[float, float]] = [
-            (U_m, c_mid_u),
-            (b_cb_u, b_cb_u + U_m),
-        ]
-        if not sym_margins:
-            boundary_vertices.append((L_m, c_mid_l))
-            boundary_vertices.append((b_cb_l, b_cb_l + L_m))
-        if not sym_bc:
-            boundary_vertices.append((c_mid_u, U_m))
-            if not sym_margins:
-                boundary_vertices.append((c_mid_l, L_m))
-    else:
-        boundary_vertices = [(U_m, 0.0)]
-        if not sym_margins:
-            boundary_vertices.append((L_m, 0.0))
-        if not sym_bc:
-            boundary_vertices.append((0.0, U_m))
-            if not sym_margins:
-                boundary_vertices.append((0.0, L_m))
-
-    n_bnd_sims = max(criteria.n_mc_sims // 2, 500)
-    boundary_rate = 0.0
-    for v_idx, (b_b, b_c) in enumerate(boundary_vertices):
-        rate_v, _, _, _, _ = _simulate_three_way_bayesian_lmm_trials(
-            sites_list=sites_list,
-            shared=shared,
-            criteria=criteria,
-            design=design,
-            bias_b=b_b,
-            bias_c=b_c,
-            n_sims=n_bnd_sims,
-            seed=criteria.random_seed + 999 + v_idx * 17,
+    boundary_rate: float | None = None
+    if compute_boundary_rate:
+        L_m, U_m = criteria.lower_margin, criteria.upper_margin
+        sym_margins = math.isclose(abs(L_m), abs(U_m), rel_tol=1e-6, abs_tol=1e-9)
+        sym_bc = (
+            math.isclose(site_b.run_sd.sd, site_c.run_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
+            and math.isclose(site_b.rep_sd.sd, site_c.rep_sd.sd, rel_tol=1e-6, abs_tol=1e-9)
+            and (site_b.effective_run_prior() == site_c.effective_run_prior())
         )
-        boundary_rate = max(boundary_rate, float(rate_v))
+        if criteria.three_way_mode == "all_pairwise":
+            c_mid_u = 0.5 * (max(L_m, U_m + L_m) + U_m)
+            c_mid_l = 0.5 * (L_m + min(U_m, U_m + L_m))
+            b_cb_u = 0.5 * (max(L_m, L_m - U_m) + min(U_m, 0.0))
+            b_cb_l = 0.5 * (max(L_m, 0.0) + min(U_m, U_m - L_m))
+            boundary_vertices: list[tuple[float, float]] = [
+                (U_m, c_mid_u),
+                (b_cb_u, b_cb_u + U_m),
+            ]
+            if not sym_margins:
+                boundary_vertices.append((L_m, c_mid_l))
+                boundary_vertices.append((b_cb_l, b_cb_l + L_m))
+            if not sym_bc:
+                boundary_vertices.append((c_mid_u, U_m))
+                if not sym_margins:
+                    boundary_vertices.append((c_mid_l, L_m))
+        else:
+            boundary_vertices = [(U_m, 0.0)]
+            if not sym_margins:
+                boundary_vertices.append((L_m, 0.0))
+            if not sym_bc:
+                boundary_vertices.append((0.0, U_m))
+                if not sym_margins:
+                    boundary_vertices.append((0.0, L_m))
+
+        n_bnd_sims = max(criteria.n_mc_sims // 2, 500)
+        boundary_rate = 0.0
+        for v_idx, (b_b, b_c) in enumerate(boundary_vertices):
+            rate_v, _, _, _, _ = _simulate_three_way_bayesian_lmm_trials(
+                sites_list=sites_list,
+                shared=shared,
+                criteria=criteria,
+                design=design,
+                bias_b=b_b,
+                bias_c=b_c,
+                n_sims=n_bnd_sims,
+                seed=criteria.random_seed + 999 + v_idx * 17,
+            )
+            boundary_rate = max(boundary_rate, float(rate_v))
 
     return PowerResult(
         design=design,
@@ -1770,7 +1938,7 @@ def analyze_three_way_power(
         se_by_comparison=se_map,
         df_by_comparison=df_map,
         power_by_comparison=per_comp_out,
-        boundary_false_equiv_rate=float(boundary_rate),
+        boundary_false_equiv_rate=float(boundary_rate) if boundary_rate is not None else None,
         notes=notes,
     )
 
@@ -1780,11 +1948,14 @@ def analyze_power(
     shared: SharedUncertainty,
     criteria: EquivalenceCriteria,
     design: DesignSpec,
+    compute_boundary_rate: bool = True,
 ) -> PowerResult:
     """Dispatch power analysis based on criteria.transfer_type."""
     if criteria.transfer_type == "two_way":
         return analyze_two_way_power(sites, shared, criteria, design)
-    return analyze_three_way_power(sites, shared, criteria, design)
+    return analyze_three_way_power(
+        sites, shared, criteria, design, compute_boundary_rate=compute_boundary_rate
+    )
 
 
 def generate_power_curve_vs_bias(
@@ -1807,7 +1978,7 @@ def generate_power_curve_vs_bias(
         fast_criteria.expected_bias_b = float(b)
         if criteria.transfer_type == "three_way":
             fast_criteria.expected_bias_c = float(criteria.expected_bias_c)
-        res = analyze_power(sites, shared, fast_criteria, design)
+        res = analyze_power(sites, shared, fast_criteria, design, compute_boundary_rate=False)
         rows.append(
             {
                 "true_bias": float(b),
@@ -1848,7 +2019,7 @@ def search_candidate_designs(
                     analyst_names=base_design.analyst_names,
                 )
 
-                res = analyze_power(sites, shared, fast_criteria, cand)
+                res = analyze_power(sites, shared, fast_criteria, cand, compute_boundary_rate=False)
                 meets_target = res.joint_power >= criteria.target_power
                 records.append(
                     {

@@ -43,13 +43,19 @@ def test_pool_variance_components():
     expected_sd = math.sqrt((10.0 * 1.0 + 30.0 * 4.0) / 40.0)
     assert math.isclose(pooled.sd, expected_sd, rel_tol=1e-9)
     assert math.isclose(pooled.df, 40.0)
+    assert pooled.source == "data"
 
-    # Missing run-column placeholder (sd=0, df=1) must not dilute a substantive manual run SD
+    # Missing run-column placeholder (sd=0, df=1) must not dilute a substantive data estimate
     placeholder = VarianceComponent(sd=0.0, df=1.0, source="manual", notes="No run column; within-item variability assigned to repeatability")
     manual = VarianceComponent(sd=1.0, df=4.0, source="manual", notes="Manual between-run estimate")
     pooled_clean = pool_variance_components([placeholder, manual])
     assert math.isclose(pooled_clean.sd, 1.0, rel_tol=1e-9)
     assert math.isclose(pooled_clean.df, 4.0, rel_tol=1e-9)
+
+    # Synthetic df splits (from Combined IP) must be rejected by pool_variance_components
+    synth = VarianceComponent(sd=0.5, df=7.5, source="manual", df_is_synthetic=True)
+    with pytest.raises(ValueError, match="synthetic df"):
+        pool_variance_components([c1, synth])
 
 
 def test_variance_component_recovery_single_site():

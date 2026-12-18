@@ -14,8 +14,8 @@ import streamlit as st
 
 
 def render_tab1_math_methods() -> None:
-    """Collapsible mathematical reference for Tab 1 (Variance Components, Scale & Pooling)."""
-    with st.expander("📐 Statistical Methods: Variance Model, Scale & Pooling", expanded=False):
+    """Collapsible mathematical reference for Tab 1 (Variance Components, Scale & Estimation)."""
+    with st.expander("📐 Statistical Methods: Variance Model, Scale & Estimation", expanded=False):
         st.markdown(
             r"""
 #### 1. Hierarchical Measurement Model
@@ -47,16 +47,13 @@ $$\sigma_{\ln} = \sqrt{\ln\!\left(1 + \text{CV}^2\right)}, \qquad \text{CV} = \s
 
 A mean difference $\delta = \mu_B^* - \mu_A^*$ on the log scale corresponds to a **Geometric Mean Ratio (GMR)** of $\exp(\delta)$, or relative percent shift $100 \times (\exp(\delta) - 1)\%$.
 
-#### 3. Estimation from Uploaded Data & df-Weighted Pooling
+#### 3. Estimation from Uploaded Data
 - **Multi-Factor Unbalanced-Safe ANOVA (Searle, Casella & McCulloch, 1992):**
   - *Crossed `item × run` data:* Estimated via **Henderson Method III** (orthogonal fitting-constants sums of squares $R(\text{run} \mid \text{item})$, $R(\text{item} \mid \text{run})$, and residual $df_e = N - \text{rank}([Z_I, Z_R])$), cleanly separating run, item, and repeatability variance even at $K = 1$ replicate per cell.
   - *Nested `run(item)` data:* Estimated via exact two-stage unbalanced nested ANOVA ($df_{\text{item}} = I - 1$, $df_{\text{run}} = C - I$, $df_{\text{rep}} = N - C$) with exact expected mean square coefficients $(k_1, k_2, k_3)$.
   - *Multi-site shared items:* Site × Item interaction subtracts exact per-cell harmonic error ($\overline{\sigma_{\text{rep}}^2}/n_h$ for crossed runs; $\overline{\sigma_{\text{run}}^2}/R_h + \overline{\sigma_{\text{rep}}^2}/n_h$ for nested runs), and across-item variance uses $(MS_{\text{item, multi}} - MS_{\text{int}})/S$ so $\sigma_{\text{site}\times\text{item}}^2$ is never double-counted.
   - *Satterthwaite degrees of freedom:* Applied strictly to orthogonal/independent linear combinations of mean squares $\sum_k c_k MS_k$ (Satterthwaite, 1946).
-
-- **Mixing / Pooling Data + Manual Inputs (Burdick & Graybill, 1992):** Multiple independent variance estimates $(s_m, \nu_m)$ are combined via df-weighted sums of squares:
-
-$$s_{\text{pool}} = \sqrt{\frac{\sum_m \nu_m s_m^2}{\sum_m \nu_m}}, \qquad \nu_{\text{pool}} = \sum_m \nu_m$$
+- **Multi-Site Data-Only Combining (Burdick & Graybill, 1992):** When uploaded data spans multiple sites without shared items, per-site across-item estimates $(s_m, \nu_m)$ are combined via df-weighted sums of squares $s_{\text{pool}} = \sqrt{\sum_m \nu_m s_m^2 / \sum_m \nu_m}$.
 
 ---
 ##### References

@@ -6,7 +6,7 @@ ARCHITECTURAL ROLE (Core Statistical Utilities — no Streamlit/UI imports):
      (do NOT reimplement log/CV math in `app.py`, `plotting.py`, or `evaluation/`).
   2. Tabular file ingestion (CSV/TSV/Excel, long & wide formats) and heuristic column detection.
   3. Unbalanced-safe ANOVA method-of-moments variance decomposition with Satterthwaite df.
-  4. df-weighted pooling (`pool_variance_components`) for mixing uploaded data with manual inputs.
+  4. Data-to-data df-weighted pooling (`pool_variance_components`) across uploaded site datasets.
 
 DEPENDENCY RULE:
 - Depends only on `src.models`, `numpy`, `pandas`, and stdlib.
@@ -77,20 +77,24 @@ def pct_margin_to_log_bounds(
 
 def pool_variance_components(
     components: Iterable[VarianceComponent],
-    source_label: str = "pooled",
+    source_label: str = "data",
 ) -> VarianceComponent:
-    """Pool multiple variance estimates using df-weighted sums of squares.
+    """Pool multiple independent variance estimates using df-weighted sums of squares.
 
-    Excludes uninformative zero-variance placeholders (e.g., missing run column or 0% run share)
-    whenever at least one substantive estimate is present.
+    Excludes uninformative zero-variance placeholders (e.g., missing run column or single-level data)
+    whenever at least one substantive estimate is present, and rejects synthetic df splits.
     """
-    all_valid = [c for c in components if c.df > 0]
+    comp_list = list(components)
+    if any(c.df_is_synthetic for c in comp_list):
+        raise ValueError(
+            "Cannot pool variance components with synthetic df (e.g., derived from a Combined IP split)."
+        )
+    all_valid = [c for c in comp_list if c.df > 0]
     if not all_valid:
         return VarianceComponent(sd=0.0, df=1.0, source="manual")
     _placeholder_prefixes = (
         "No run column",
         "Single-level data",
-        "Derived from IP (0%",
     )
     substantive = [
         c for c in all_valid
