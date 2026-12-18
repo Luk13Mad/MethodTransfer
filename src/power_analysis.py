@@ -873,8 +873,8 @@ def analyze_two_way_power(
 ) -> PowerResult:
     """Compute mean equivalence power and optional MLS precision power for balanced paired 2-way TOST."""
     site_names = list(sites.keys())
-    if len(site_names) < 2:
-        raise ValueError("Two-way transfer requires at least two sites (A and B).")
+    if len(site_names) != 2:
+        raise ValueError("Two-way transfer requires exactly two sites.")
     design.validate()
     site_a = sites[site_names[0]]
     site_b = sites[site_names[1]]
@@ -1537,8 +1537,8 @@ def analyze_three_way_power(
 ) -> PowerResult:
     """Compute mean equivalence power and operating characteristics for 3-way Bayesian LMM."""
     site_names = list(sites.keys())
-    if len(site_names) < 3:
-        raise ValueError("Three-way transfer requires three sites (A, B, and C).")
+    if len(site_names) != 3:
+        raise ValueError("Three-way transfer requires exactly three sites (A, B, and C).")
     design.validate()
     site_a, site_b, site_c = sites[site_names[0]], sites[site_names[1]], sites[site_names[2]]
     sites_list = [site_a, site_b, site_c]
