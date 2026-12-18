@@ -21,12 +21,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
 TransferType = Literal["two_way", "three_way"]
 RunStructure = Literal["crossed", "nested"]
 ScaleType = Literal["absolute", "relative_log"]
 ThreeWayComparisonMode = Literal["vs_reference", "all_pairwise"]
+BayesianEquivalenceRule = Literal["two_one_sided", "joint_rope"]
 SourceKind = Literal["manual", "data", "copied"]
 
 
@@ -189,7 +190,8 @@ class EquivalenceCriteria:
 
     # 3-way Bayesian LMM settings
     three_way_mode: ThreeWayComparisonMode = "vs_reference"
-    rope_prob_threshold: float = 0.95  # P(delta in [L, U] | data) >= threshold
+    bayesian_equivalence_rule: BayesianEquivalenceRule = "two_one_sided"
+    rope_prob_threshold: float = 0.95  # P(delta in [L, U]) or min(P(delta>L), P(delta<U)) >= threshold
     prior_bias_sd: float | None = None  # Weakly informative N(0, tau^2); None -> auto 2 * max(|L|, |U|)
 
     # Optional precision / SD comparability criterion
@@ -205,6 +207,27 @@ class EquivalenceCriteria:
             return float(self.prior_bias_sd)
         half_width = max(abs(self.lower_margin), abs(self.upper_margin))
         return float(max(2.0 * half_width, 1e-6))
+
+
+def compute_within_prior_scale(
+    sites: Iterable[SiteUncertainty],
+    shared: SharedUncertainty,
+    margin_half_width: float,
+) -> float:
+    """Physical, margin-independent weakly informative SD prior scale.
+
+    Anchors to 2.5 * max(site IP SDs, site_by_item_sd) so widening the equivalence
+    margin Delta never artificially inflates assumed measurement noise (which broke
+    monotonicity at R = 2 / df_run = 1). Falls back to margin_half_width only when
+    all planned within-site SDs are 0.
+    """
+    max_phys_sd = max(
+        [s.intermediate_precision_sd for s in sites] + [shared.site_by_item_sd.sd],
+        default=0.0,
+    )
+    if max_phys_sd > 0.0:
+        return float(max(2.5 * max_phys_sd, 1e-6))
+    return float(max(margin_half_width, 1e-6))
 
 
 @dataclass

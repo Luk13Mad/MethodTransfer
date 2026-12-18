@@ -183,8 +183,13 @@ def generate_evaluation_report_markdown(
             )
     else:
         hdi_lbl = result.diagnostics.get("hdi_prob", "95%")
+        bayes_metric_hdr = (
+            "min(P(δ>L), P(δ<U))"
+            if plan.criteria.bayesian_equivalence_rule == "two_one_sided"
+            else "P(δ ∈ ROPE)"
+        )
         lines.append(
-            f"| Comparison | Posterior Mean | Post SD | {hdi_lbl} HDI | P(δ ∈ ROPE) | R-hat | ESS | Mean Decision |"
+            f"| Comparison | Posterior Mean | Post SD | {hdi_lbl} HDI | {bayes_metric_hdr} | R-hat | ESS | Mean Decision |"
         )
         lines.append("|---|---:|---:|---|---:|---:|---:|---|")
         for comp in result.comparisons:

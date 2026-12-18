@@ -50,7 +50,7 @@ from src.evaluation.tost import (
     _clean_evaluation_df,
     _compute_site_summaries,
 )
-from src.models import TransferPlan
+from src.models import TransferPlan, compute_within_prior_scale
 
 # Keep PyMC logger tidy inside Streamlit
 logging.getLogger("pymc").setLevel(logging.WARNING)
@@ -137,6 +137,7 @@ def _fit_three_way_pymc_lmm(
     opt_in_run_priors: dict[int, tuple[float, float] | None] | None = None,
     three_way_mode: str = "vs_reference",
     sd_prior_scale_multiplier: float = 1.0,
+    within_prior_scale_base: float | None = None,
     run_prior_sensitivity_mode: str = "baseline",
     pooled_residual_variance: bool = False,
     n_chains: int = 4,
@@ -163,7 +164,12 @@ def _fit_three_way_pymc_lmm(
     y_mean = float(np.mean(y))
     y_sd = max(float(np.std(y, ddof=1)), 1e-12 * max(abs(y_mean), 1.0))
     margin_hw = max(float(margin_half_width), 1e-6)
-    within_prior_scale = max(float(sd_prior_scale_multiplier) * margin_hw, 1e-6)
+    base_within = (
+        float(within_prior_scale_base)
+        if (within_prior_scale_base is not None and within_prior_scale_base > 0.0)
+        else margin_hw
+    )
+    within_prior_scale = max(float(sd_prior_scale_multiplier) * base_within, 1e-6)
     item_prior_scale = max(5.0 * margin_hw, 2.0 * float(planned_item_sd), 1e-6)
     mu_ref_sigma = max(10.0 * item_prior_scale, 10.0 * y_sd, 1e-3)
 
@@ -328,16 +334,16 @@ def _fit_three_way_pymc_lmm(
             mu_lin = mu_lin + (item_sd * z_item)[item_codes]
             vc_var_names.append(("item_sd", "item_sd"))
 
-        # Site x Item interaction random effect — non-centered, margin-anchored prior
+        # Site x Item interaction random effect — non-centered, physical-scale Half-t(7) prior
         if has_si_re:
-            si_sd = pm.HalfStudentT("site_by_item_sd", nu=4, sigma=within_prior_scale)
+            si_sd = pm.HalfStudentT("site_by_item_sd", nu=7, sigma=within_prior_scale)
             z_si = pm.Normal("z_si", mu=0.0, sigma=1.0, dims="site_item")
             mu_lin = mu_lin + (si_sd * z_si)[si_codes]
             vc_var_names.append(("site_by_item_sd", "site_by_item_sd"))
 
         # Between-run random effects per site:
         # - For R >= 2 (or nested R=1, I>=2) with opted-in historical prior: InverseGamma prior
-        # - Otherwise (default): weakly informative margin-anchored HalfStudentT(4)
+        # - Otherwise (default): weakly informative physical-scale HalfStudentT(7)
         # - For crossed R = 1 with opted-in prior: exact analytical marginal StudentT shift
         run_sd_vars: dict[int, Any] = {}
         for s_i in range(3):
@@ -352,7 +358,7 @@ def _fit_three_way_pymc_lmm(
                     )
                     r_sd = pm.Deterministic(r_meta["var_name"], pm.math.sqrt(r_var))
                 else:
-                    r_sd = pm.HalfStudentT(r_meta["var_name"], nu=4, sigma=within_prior_scale)
+                    r_sd = pm.HalfStudentT(r_meta["var_name"], nu=7, sigma=within_prior_scale)
                 z_run = pm.Normal(f"z_{r_meta['var_name']}", mu=0.0, sigma=1.0, dims=r_meta["coord"])
                 mu_lin = mu_lin + r_meta["mask_f"] * (r_sd * z_run)[r_meta["idx"]]
                 run_sd_vars[s_i] = r_sd
@@ -368,14 +374,14 @@ def _fit_three_way_pymc_lmm(
 
         pm.Deterministic("mu_fitted", mu_lin, dims="obs_id")
 
-        # Residual SD: pooled (homoscedastic) OR per-site (heteroscedastic), margin-anchored Half-StudentT(nu=4)
+        # Residual SD: pooled (homoscedastic) OR per-site (heteroscedastic), physical-scale Half-StudentT(nu=7)
         if pooled_residual_variance:
-            rep_sd_scalar = pm.HalfStudentT("rep_sd_pooled", nu=4, sigma=within_prior_scale)
+            rep_sd_scalar = pm.HalfStudentT("rep_sd_pooled", nu=7, sigma=within_prior_scale)
             obs_sigma = rep_sd_scalar
             rep_sd_by_site = [rep_sd_scalar, rep_sd_scalar, rep_sd_scalar]
             model_notes.append("Fitted with pooled (homoscedastic) residual SD across all three sites.")
         else:
-            rep_sd_vec = pm.HalfStudentT("rep_sd", nu=4, sigma=within_prior_scale, dims="site")
+            rep_sd_vec = pm.HalfStudentT("rep_sd", nu=7, sigma=within_prior_scale, dims="site")
             obs_sigma = rep_sd_vec[site_idx]
             rep_sd_by_site = [rep_sd_vec[0], rep_sd_vec[1], rep_sd_vec[2]]
 
@@ -588,7 +594,11 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                     equivalence_upper=c.upper_margin,
                     passed_mean=False,
                     p_value_or_rope_prob=0.0,
-                    metric_label="P(δ in ROPE | data)",
+                    metric_label=(
+                        "min(P(δ > L), P(δ < U))"
+                        if c.bayesian_equivalence_rule == "two_one_sided"
+                        else "P(δ in ROPE | data)"
+                    ),
                     threshold=c.rope_prob_threshold,
                     sd_ratio_estimate=float("nan") if (c.include_precision_check and has_ratio) else None,
                     sd_ratio_upper_bound=float("nan") if (c.include_precision_check and has_ratio) else None,
@@ -615,6 +625,9 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             )
 
         margin_hw = 0.5 * (c.upper_margin - c.lower_margin)
+        within_scale_base = compute_within_prior_scale(
+            plan.sites.values(), plan.shared_uncertainty, margin_hw
+        )
         fit = _fit_three_way_pymc_lmm(
             df=df,
             site_names=site_names,
@@ -626,6 +639,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             opt_in_run_priors=opt_in_run_priors,
             three_way_mode=c.three_way_mode,
             sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
+            within_prior_scale_base=within_scale_base,
             run_prior_sensitivity_mode=self.run_prior_sensitivity_mode,
             pooled_residual_variance=self.pooled_residual_variance,
             n_chains=self.n_chains,
@@ -723,11 +737,18 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
 
             in_rope = (flat > c.lower_margin) & (flat < c.upper_margin)
             joint_in_rope_mask = in_rope if joint_in_rope_mask is None else (joint_in_rope_mask & in_rope)
-            rope_prob = float(np.mean(in_rope))
-            passed_mean = bool(rope_prob >= c.rope_prob_threshold)
+            p_gt_l = float(np.mean(flat > c.lower_margin))
+            p_lt_u = float(np.mean(flat < c.upper_margin))
+            if c.bayesian_equivalence_rule == "two_one_sided":
+                equiv_prob = min(p_gt_l, p_lt_u)
+                metric_lbl = "min(P(δ > L), P(δ < U))"
+            else:
+                equiv_prob = float(np.mean(in_rope))
+                metric_lbl = "P(δ in ROPE | data)"
+            passed_mean = bool(equiv_prob >= c.rope_prob_threshold)
             if passed_mean and (hdi_lo < c.lower_margin or hdi_hi > c.upper_margin):
                 warnings.append(
-                    f"Note ({label}): P(δ ∈ ROPE) = {rope_prob:.2%} met the {c.rope_prob_threshold:.0%} "
+                    f"Note ({label}): {metric_lbl} = {equiv_prob:.2%} met the {c.rope_prob_threshold:.0%} "
                     f"threshold while the two-sided {self.hdi_prob:.0%} HDI slightly extends past a margin "
                     "(an expected asymmetry when posterior tail mass is concentrated on one side)."
                 )
@@ -767,8 +788,8 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                     equivalence_lower=c.lower_margin,
                     equivalence_upper=c.upper_margin,
                     passed_mean=passed_mean,
-                    p_value_or_rope_prob=rope_prob,
-                    metric_label="P(δ in ROPE | data)",
+                    p_value_or_rope_prob=equiv_prob,
+                    metric_label=metric_lbl,
                     threshold=c.rope_prob_threshold,
                     r_hat=r_hat,
                     ess=ess_b,
@@ -875,6 +896,8 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                 "n_observations": int(len(df)),
                 "prior_bias_sd": eff_bias_prior,
                 "sd_prior_scale_multiplier": self.sd_prior_scale_multiplier,
+                "within_prior_scale": within_scale_base * self.sd_prior_scale_multiplier,
+                "bayesian_equivalence_rule": c.bayesian_equivalence_rule,
                 "joint_rope_prob": float(np.mean(joint_in_rope_mask)) if joint_in_rope_mask is not None else None,
                 "arviz_summary": az_summary_records,
                 "ppc": fit["ppc"],

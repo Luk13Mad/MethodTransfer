@@ -99,7 +99,7 @@ The `df` fields in **Tab 1** do **not** represent how many samples you plan to r
 
 **How `df` is used in each transfer mode:**
 - **Two-Way Frequentist TOST:** Evaluates planning power directly at your entered planning SDs (historical `df` is not injected as a Bayesian prior in standalone frequentist TOST).
-- **Three-Way Bayesian LMM:** By default, all variance priors are weakly informative ($\text{Half-}t_4(0, \Delta)$), so planning SDs generate realistic trial variability without injecting overly optimistic priors into the evaluation posterior. Only if you explicitly opt into **Use Historical Between-Run SD as Informative Prior** for a validated site does `Prior Run df` weight an $\text{InverseGamma}(\text{df}/2,\, \text{df}\cdot s^2/2)$ prior (which should generally be reserved for Reference Site A).
+- **Three-Way Bayesian LMM:** By default, all variance priors are weakly informative and physically anchored ($\text{Half-}t_7(0, 2.5\cdot\sigma_{\text{IP},\max})$, independent of $\Delta$), so planning SDs generate realistic trial variability without injecting overly optimistic priors into the evaluation posterior. Only if you explicitly opt into **Use Historical Between-Run SD as Informative Prior** for a validated site does `Prior Run df` weight an $\text{InverseGamma}(\text{df}/2,\, \text{df}\cdot s^2/2)$ prior (which should generally be reserved for Reference Site A).
             """
         )
 
@@ -200,9 +200,9 @@ Mean equivalence alone does *not* guarantee the receiving lab is as precise as t
             "For Two-Way TOST at $\\alpha = 0.05$, this should be $\\le 5.0\\%$. For Three-Way Bayesian LMM with `ROPE threshold = 0.95` and a weakly informative prior, it is typically $\\le 5\\%$ (often lower under `All Pairwise` or when sample size is small).",
         ),
         (
-            "Why does Two-Way TOST use a 90% CI at α = 0.05, while Three-Way Bayesian LMM shows a 95% HDI and P(ROPE) ≥ 95%?",
-            "In frequentist TOST, testing two one-sided hypotheses each at $\\alpha = 0.05$ is algebraically equivalent to checking whether a two-sided $100(1 - 2\\alpha)\\% = 90\\%$ confidence interval sits completely inside $[L, U]$—while still capping the overall Type I error rate at $5\\%$. "
-            "In Bayesian estimation, the decision rule is directly the posterior probability inside the ROPE ($P(L < \\delta < U \\mid \\text{data}) \\ge 95\\%$), and the 95% HDI summarizes the central 95% of the posterior distribution.",
+            "Why does Two-Way TOST use a 90% CI at α = 0.05, while Three-Way Bayesian LMM defaults to Two One-Sided Posterior checks at 95% (90% HDI)?",
+            "In frequentist TOST, testing two one-sided hypotheses each at $\\alpha = 0.05$ is algebraically equivalent to checking whether a two-sided $100(1 - 2\\alpha)\\% = 90\\%$ confidence interval sits completely inside $[L, U]$—while capping Type I error at $5\\%$. "
+            "With **Two One-Sided Posterior (Bayesian TOST)**, the Bayesian model likewise checks $P(\\delta > L \\mid \\text{data}) \\ge 95\\%$ and $P(\\delta < U \\mid \\text{data}) \\ge 95\\%$ (matching the 90% HDI). You can optionally switch to the stricter **Joint ROPE** rule ($P(L < \\delta < U \\mid \\text{data}) \\ge 95\\%$).",
         ),
         (
             "Can Tab 4 still evaluate my experiment if a few measurements failed or went missing in the lab?",
@@ -212,7 +212,7 @@ Mean equivalence alone does *not* guarantee the receiving lab is as precise as t
         (
             "Why does Tab 2 use fast vectorized integration / SNIS for 3-Way power while Tab 4 uses full PyMC NUTS?",
             "During planning (Tab 2), moving a slider or running a DoE grid search evaluates tens of thousands of simulated trials—running full PyMC NUTS inside a grid search would take hours. "
-            "Tab 2 uses vectorized sufficient-statistic Bayesian Self-Normalized Importance Sampling (SNIS) over the exact same `InverseGamma` and margin-anchored $\\text{Half-}t_4$ priors as Tab 4, matching PyMC NUTS pass rates in milliseconds; once your actual data arrive in Tab 4, **PyMC NUTS + ArviZ** performs the full MCMC posterior inference.",
+            "Tab 2 uses vectorized sufficient-statistic Bayesian Self-Normalized Importance Sampling (SNIS) over the exact same `InverseGamma` and physically anchored $\\text{Half-}t_7$ priors as Tab 4, matching PyMC NUTS pass rates in milliseconds; once your actual data arrive in Tab 4, **PyMC NUTS + ArviZ** performs the full MCMC posterior inference.",
         ),
         (
             "Does this tool only apply to pharma/biotech, or also to industrial manufacturing (automotive, tech, defense)?",

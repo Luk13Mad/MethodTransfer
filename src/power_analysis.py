@@ -37,6 +37,7 @@ from src.models import (
     PowerResult,
     SharedUncertainty,
     SiteUncertainty,
+    compute_within_prior_scale,
 )
 
 
@@ -1209,7 +1210,7 @@ def _simulate_three_way_bayesian_lmm_trials(
     lbl_cb = f"{names[2]} vs {names[1]}"
 
     margin_hw = max(0.5 * (criteria.upper_margin - criteria.lower_margin), 1e-6)
-    within_prior_scale = margin_hw
+    within_prior_scale = compute_within_prior_scale(sites_list, shared, margin_hw)
     tau = criteria.effective_prior_bias_sd()
 
     nested_r1 = (design.run_structure == "nested") and (nr == 1) and (ni >= 2)
@@ -1533,14 +1534,14 @@ def _simulate_three_way_bayesian_lmm_trials(
         log_target = np.zeros((bs_cur, q_size), dtype=float)
         for s in range(3):
             vr = v_rep_prop[:, :, s]
-            log_target += _half_student_t_logpdf_sd(np.sqrt(vr), 4.0, within_prior_scale) - np.log(2.0 * np.sqrt(vr))
+            log_target += _half_student_t_logpdf_sd(np.sqrt(vr), 7.0, within_prior_scale) - np.log(2.0 * np.sqrt(vr))
             if has_run_in_mod:
                 vrs = v_run_prop[:, :, s]
                 if use_hist_run[s]:
                     b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                     log_target += _invgamma_logpdf(vrs, 0.5 * nu_run_prior[s], b_prior)
                 else:
-                    log_target += _half_student_t_logpdf_sd(np.sqrt(vrs), 4.0, within_prior_scale) - np.log(
+                    log_target += _half_student_t_logpdf_sd(np.sqrt(vrs), 7.0, within_prior_scale) - np.log(
                         2.0 * np.sqrt(vrs)
                     )
             elif design.run_structure == "crossed" and nr == 1 and opt_in_priors[s] is not None:
@@ -1548,7 +1549,7 @@ def _simulate_three_way_bayesian_lmm_trials(
                 b_prior = max(0.5 * nu_run_prior[s] * (prior_run_sd[s] ** 2), 1e-18)
                 log_target += _invgamma_logpdf(vrs, 0.5 * nu_run_prior[s], b_prior)
         if has_si_re:
-            log_target += _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 4.0, within_prior_scale) - np.log(
+            log_target += _half_student_t_logpdf_sd(np.sqrt(v_si_prop), 7.0, within_prior_scale) - np.log(
                 2.0 * np.sqrt(v_si_prop)
             )
 
@@ -1619,9 +1620,23 @@ def _simulate_three_way_bayesian_lmm_trials(
         sd_ca = np.sqrt(np.maximum(pv22, 1e-18))
         sd_cb = np.sqrt(np.maximum(pv11 + pv22 - 2.0 * pv12, 1e-18))
 
-        pr_ba = np.sum(w * (special.ndtr((U - mu_ba) / sd_ba) - special.ndtr((L - mu_ba) / sd_ba)), axis=1)
-        pr_ca = np.sum(w * (special.ndtr((U - mu_ca) / sd_ca) - special.ndtr((L - mu_ca) / sd_ca)), axis=1)
-        pr_cb = np.sum(w * (special.ndtr((U - mu_cb) / sd_cb) - special.ndtr((L - mu_cb) / sd_cb)), axis=1)
+        if criteria.bayesian_equivalence_rule == "two_one_sided":
+            pr_ba = np.minimum(
+                np.sum(w * special.ndtr((U - mu_ba) / sd_ba), axis=1),
+                np.sum(w * special.ndtr((mu_ba - L) / sd_ba), axis=1),
+            )
+            pr_ca = np.minimum(
+                np.sum(w * special.ndtr((U - mu_ca) / sd_ca), axis=1),
+                np.sum(w * special.ndtr((mu_ca - L) / sd_ca), axis=1),
+            )
+            pr_cb = np.minimum(
+                np.sum(w * special.ndtr((U - mu_cb) / sd_cb), axis=1),
+                np.sum(w * special.ndtr((mu_cb - L) / sd_cb), axis=1),
+            )
+        else:
+            pr_ba = np.sum(w * (special.ndtr((U - mu_ba) / sd_ba) - special.ndtr((L - mu_ba) / sd_ba)), axis=1)
+            pr_ca = np.sum(w * (special.ndtr((U - mu_ca) / sd_ca) - special.ndtr((L - mu_ca) / sd_ca)), axis=1)
+            pr_cb = np.sum(w * (special.ndtr((U - mu_cb) / sd_cb) - special.ndtr((L - mu_cb) / sd_cb)), axis=1)
 
         p_ba = pr_ba >= thresh
         p_ca = pr_ca >= thresh

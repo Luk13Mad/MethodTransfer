@@ -558,3 +558,32 @@ def test_three_way_r1_k1_with_si_sd_blocks_precision():
     res = ev_fast.evaluate(plan, df_sim)
     assert res.passed_precision_all is False
     assert any("1 observation per (site, item)" in w for w in res.warnings)
+
+
+def test_three_way_pymc_physical_prior_and_equivalence_rules():
+    """Verify Tab 4 PyMC anchors within_prior_scale to 2.5*max_phys_sd (independent of Delta) and supports both rules."""
+    from src.models import compute_within_prior_scale
+
+    plan_tos = _make_plan("three_way", scale="absolute", include_precision=False)
+    plan_tos.criteria.lower_margin = -10.0
+    plan_tos.criteria.upper_margin = 10.0
+    plan_tos.criteria.bayesian_equivalence_rule = "two_one_sided"
+    df_sim = simulate_completed_experiment(plan_tos, seed=31)
+
+    expected_scale = compute_within_prior_scale(
+        plan_tos.sites.values(), plan_tos.shared_uncertainty, 10.0
+    )
+    assert expected_scale < 2.0  # Physical scale (~1.15), NOT margin half-width (10.0)!
+
+    ev_fast = ThreeWayBayesianLMMEvaluator(n_chains=2, n_warmup=150, n_draws=150, hdi_prob=0.90, run_ppc=False)
+    res_tos = ev_fast.evaluate(plan_tos, df_sim)
+    assert math.isclose(res_tos.diagnostics["within_prior_scale"], expected_scale, rel_tol=1e-9)
+    assert res_tos.diagnostics["bayesian_equivalence_rule"] == "two_one_sided"
+    assert res_tos.comparisons[0].metric_label == "min(P(δ > L), P(δ < U))"
+
+    plan_rope = TransferPlan.from_json(plan_tos.to_json())
+    plan_rope.criteria.bayesian_equivalence_rule = "joint_rope"
+    res_rope = ev_fast.evaluate(plan_rope, df_sim)
+    assert res_rope.diagnostics["bayesian_equivalence_rule"] == "joint_rope"
+    assert res_rope.comparisons[0].metric_label == "P(δ in ROPE | data)"
+    assert res_tos.comparisons[0].p_value_or_rope_prob >= res_rope.comparisons[0].p_value_or_rope_prob - 1e-12

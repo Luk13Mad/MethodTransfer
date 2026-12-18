@@ -592,6 +592,9 @@ def test_three_way_snis_small_df_no_tail_truncation():
     pwr_121, _, _, _, ess_121 = _simulate_three_way_bayesian_lmm_trials(
         sites_nb, sh_nb, crit_nb, DesignSpec(1, 2, 1, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42
     )
+    pwr_121_4096, _, _, _, _ = _simulate_three_way_bayesian_lmm_trials(
+        sites_nb, sh_nb, crit_nb, DesignSpec(1, 2, 1, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42, q_draws=4096
+    )
     pwr_221, _, _, _, ess_221 = _simulate_three_way_bayesian_lmm_trials(
         sites_nb, sh_nb, crit_nb, DesignSpec(2, 2, 1, "crossed"), crit_nb.expected_bias_b, crit_nb.expected_bias_c, 800, 42
     )
@@ -601,8 +604,8 @@ def test_three_way_snis_small_df_no_tail_truncation():
     assert ess_121 >= 150.0
     assert ess_221 >= 50.0
     assert ess_323 >= 50.0
-    # Exact Bayesian power for I=1,R=2,K=1 at ±20% is ~0.05 (never the old truncated 0.77!)
-    assert pwr_121 < 0.15
+    # q=512 must closely match q=4096 (no tail-truncation bias at small df)
+    assert abs(pwr_121 - pwr_121_4096) < 0.03
     assert pwr_221 <= pwr_323 + 0.05
 
 
@@ -772,3 +775,107 @@ def test_synthetic_df_and_confounded_runs_blocked_from_informative_prior_and_rou
     assert restored.sites["Site A"].run_sd.df_is_synthetic is True
     assert restored.sites["Site A"].rep_sd.df_is_synthetic is True
     assert restored.sites["Site A"].effective_run_prior() is None
+
+
+def test_three_way_physical_prior_fixes_r2_cliff_and_two_one_sided_parity():
+    """Physical Half-t(7) prior decouples SD scale from Delta (fixing R=2 spike), and two_one_sided matches TOST parity."""
+    from src.data_ingestion import cv_to_log_sd, pct_margin_to_log_bounds
+
+    ip_log = cv_to_log_sd(0.02)
+
+    def _sites(run_share: float) -> dict[str, SiteUncertainty]:
+        r_ref = ip_log * math.sqrt(run_share)
+        p_ref = ip_log * math.sqrt(1.0 - run_share)
+        return {
+            "Ulm 1": SiteUncertainty("Ulm 1", 100.0, VarianceComponent(r_ref, 20.0), VarianceComponent(p_ref, 20.0)),
+            "Ulm 2": SiteUncertainty("Ulm 2", 100.0, VarianceComponent(r_ref * 1.15, 20.0), VarianceComponent(p_ref * 1.15, 20.0)),
+            "FN": SiteUncertainty("FN", 100.0, VarianceComponent(r_ref * 1.15, 20.0), VarianceComponent(p_ref * 1.15, 20.0)),
+        }
+
+    sh = SharedUncertainty(VarianceComponent(cv_to_log_sd(0.05), 20.0), VarianceComponent(0.0, 20.0))
+    bias = math.log(1.005)
+
+    # 1. R=2, I=3, K=3 (50/50 split): ±10% and ±20% power are realistic (>0.70, >0.95) and boundary <= 0.05
+    lo10, hi10 = pct_margin_to_log_bounds(-10.0, 10.0, use_reciprocal_upper=True)
+    lo20, hi20 = pct_margin_to_log_bounds(-20.0, 20.0, use_reciprocal_upper=True)
+    r_10 = analyze_power(
+        _sites(0.5),
+        sh,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            scale="relative_log",
+            lower_margin=lo10,
+            upper_margin=hi10,
+            expected_bias_b=bias,
+            expected_bias_c=bias,
+            n_mc_sims=800,
+        ),
+        DesignSpec(3, 2, 3, "crossed"),
+    )
+    r_20 = analyze_power(
+        _sites(0.5),
+        sh,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            scale="relative_log",
+            lower_margin=lo20,
+            upper_margin=hi20,
+            expected_bias_b=bias,
+            expected_bias_c=bias,
+            n_mc_sims=800,
+        ),
+        DesignSpec(3, 2, 3, "crossed"),
+    )
+    assert r_10.joint_power > 0.70
+    assert r_10.boundary_false_equiv_rate is not None and r_10.boundary_false_equiv_rate <= 0.05
+    assert r_20.joint_power > 0.95
+
+    # 2. Pure repeatability (0% run SD), I=3, K=2, R=2 at ±8%: no R=2 spike (>0.85 power vs old ±41.7% cliff)
+    lo8, hi8 = pct_margin_to_log_bounds(-8.0, 8.0, use_reciprocal_upper=True)
+    r_rep = analyze_power(
+        _sites(0.0),
+        sh,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            scale="relative_log",
+            lower_margin=lo8,
+            upper_margin=hi8,
+            expected_bias_b=bias,
+            expected_bias_c=bias,
+            n_mc_sims=800,
+        ),
+        DesignSpec(3, 2, 2, "crossed"),
+    )
+    assert r_rep.joint_power > 0.85
+
+    # 3. two_one_sided >= joint_rope power at small n, both <= 0.055 boundary rate
+    s_abs = _make_sites(3, run_sd=0.4, rep_sd=0.3, df=20.0)
+    sh_abs = SharedUncertainty(VarianceComponent(1.0, 10.0), VarianceComponent(0.2, 10.0))
+    d_abs = DesignSpec(4, 4, 2, "crossed")
+    r_tos = analyze_power(
+        s_abs,
+        sh_abs,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            lower_margin=-1.0,
+            upper_margin=1.0,
+            bayesian_equivalence_rule="two_one_sided",
+            n_mc_sims=800,
+        ),
+        d_abs,
+    )
+    r_jnt = analyze_power(
+        s_abs,
+        sh_abs,
+        EquivalenceCriteria(
+            transfer_type="three_way",
+            lower_margin=-1.0,
+            upper_margin=1.0,
+            bayesian_equivalence_rule="joint_rope",
+            n_mc_sims=800,
+        ),
+        d_abs,
+    )
+    assert r_tos.joint_power >= r_jnt.joint_power
+    assert r_tos.boundary_false_equiv_rate is not None and r_tos.boundary_false_equiv_rate <= 0.055
+    assert r_jnt.boundary_false_equiv_rate is not None and r_jnt.boundary_false_equiv_rate <= 0.055

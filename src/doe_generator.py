@@ -183,7 +183,9 @@ def generate_protocol_markdown(plan: TransferPlan, run_sheet: pd.DataFrame) -> s
         f"Two One-Sided Tests (TOST), one-sided alpha = {c.alpha:.3f} ({100 * (1 - 2 * c.alpha):.0f}% CI)"
         if plan.transfer_type == "two_way"
         else (
-            f"Bayesian Linear Mixed Model (LMM), ROPE probability >= {c.rope_prob_threshold:.2%}, "
+            f"Bayesian Linear Mixed Model (LMM), "
+            f"{'two one-sided posterior probabilities' if c.bayesian_equivalence_rule == 'two_one_sided' else 'ROPE probability'} "
+            f">= {c.rope_prob_threshold:.2%}, "
             f"comparisons: {'All Pairwise (B vs A, C vs A, C vs B)' if c.three_way_mode == 'all_pairwise' else 'vs Reference (B vs A, C vs A)'}"
         )
     )

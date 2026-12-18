@@ -957,6 +957,7 @@ def main() -> None:
 
                 alpha = 0.05
                 three_way_mode = "vs_reference"
+                bayes_rule = "two_one_sided"
                 rope_thresh = 0.95
                 prior_bias_sd: float | None = None
                 n_mc_sims = 2000
@@ -983,13 +984,28 @@ def main() -> None:
                     three_way_mode = (
                         "vs_reference" if comp_choice.startswith("vs Reference") else "all_pairwise"
                     )
+                    rule_choice = st.radio(
+                        "Bayesian Equivalence Rule",
+                        options=[
+                            "Two One-Sided Posterior (Bayesian TOST — parity with 2-Way α)",
+                            "Joint ROPE (stricter P(L < δ < U))",
+                        ],
+                        index=0,
+                        help=(
+                            "Bayesian TOST checks P(δ > L | data) ≥ thresh AND P(δ < U | data) ≥ thresh "
+                            "(matching 2-Way TOST operating characteristics). Joint ROPE requires P(L < δ < U | data) ≥ thresh."
+                        ),
+                    )
+                    bayes_rule = (
+                        "two_one_sided" if rule_choice.startswith("Two One-Sided") else "joint_rope"
+                    )
                     rope_thresh = st.slider(
-                        "ROPE Posterior Probability Threshold",
+                        "Posterior Equivalence Probability Threshold",
                         min_value=0.80,
                         max_value=0.99,
                         value=0.95,
                         step=0.01,
-                        help="Declare equivalence when P(L < δ < U | data) ≥ threshold for every required contrast.",
+                        help="Required posterior probability threshold for each contrast under the selected equivalence rule.",
                     )
                     use_auto_prior = st.checkbox(
                         "Auto Weakly Informative Prior on Site Bias (τ = 2·Δ)",
@@ -1052,6 +1068,7 @@ def main() -> None:
                 target_power=target_power,
                 alpha=float(alpha),
                 three_way_mode=three_way_mode,  # type: ignore[arg-type]
+                bayesian_equivalence_rule=bayes_rule,  # type: ignore[arg-type]
                 rope_prob_threshold=float(rope_thresh),
                 prior_bias_sd=prior_bias_sd,
                 include_precision_check=include_prec,
@@ -1662,7 +1679,12 @@ def main() -> None:
                         n_warmup_ui = int(mc_b.number_input("Tune / Chain", 200, 4000, 800, step=100, key="mcmc_warm"))
                         n_draws_ui = int(mc_c.number_input("Draws / Chain", 400, 5000, 1000, step=100, key="mcmc_draws"))
                         hdi_prob_ui = float(
-                            mc_d.select_slider("ArviZ HDI Mass", options=[0.90, 0.95], value=0.95, key="mcmc_hdi")
+                            mc_d.select_slider(
+                                "ArviZ HDI Mass",
+                                options=[0.90, 0.95],
+                                value=0.90 if active_eval_plan.criteria.bayesian_equivalence_rule == "two_one_sided" else 0.95,
+                                key="mcmc_hdi",
+                            )
                         )
                         mc_e, mc_f = st.columns(2)
                         target_accept_ui = float(
@@ -1794,7 +1816,12 @@ def main() -> None:
                         row_d["p_lower / p_upper"] = f"{comp.p_lower:.4g} / {comp.p_upper:.4g}"
                         row_d["TOST max p"] = f"{comp.p_value_or_rope_prob:.4g} (< {comp.threshold:.3f})"
                     else:
-                        row_d["P(δ ∈ ROPE)"] = f"{comp.p_value_or_rope_prob:.2%} (≥ {comp.threshold:.0%})"
+                        prob_col = (
+                            "min P(one-sided)"
+                            if eval_plan_used.criteria.bayesian_equivalence_rule == "two_one_sided"
+                            else "P(δ ∈ ROPE)"
+                        )
+                        row_d[prob_col] = f"{comp.p_value_or_rope_prob:.2%} (≥ {comp.threshold:.0%})"
                         row_d["R̂ / ESS"] = f"{comp.r_hat:.3f} / {comp.ess:.0f}"
                     row_d["Mean Decision"] = "PASS" if comp.passed_mean else "FAIL"
                     if comp.passed_precision is not None:
