@@ -4,6 +4,24 @@ All notable changes to **Method Transfer Planner & Evaluator** are documented in
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Three-Way Bayesian LMM Priors & Decision Rule (`src/models.py`, `src/power_analysis.py`, `src/evaluation/bayesian_lmm.py`):**
+  - Replaced margin-coupled within-site SD priors with physically anchored $\text{Half-}t_7(0, 2.5\max(\sigma_{\text{IP}}, \sigma_{\text{si}}))$ priors via `compute_within_prior_scale` (decoupled from acceptance margin $\Delta$), preventing tail inflation at $R = 2$ ($\text{df}_{\text{run}} = 1$).
+  - Made **Two One-Sided Posterior (Bayesian TOST)** ($\min(P(\delta > L \mid \mathbf{y}), P(\delta < U \mid \mathbf{y})) \ge p_{\text{thresh}}$) with official ArviZ 90% HDI the default 3-way equivalence rule, keeping **Joint ROPE** ($P(L < \delta < U \mid \mathbf{y}) \ge p_{\text{thresh}}$, 95% HDI) as an option.
+  - Restricted informative historical `InverseGamma` between-run priors to explicit opt-in on validated sites, and automatically blocked synthetic Combined-IP splits (`df_is_synthetic=True`) and confounded nested $K = 1$ sites from opting in.
+- **Two-Way Planning & Evaluation (`src/data_ingestion.py`, `src/power_analysis.py`, `src/evaluation/tost.py`):**
+  - Added Henderson Method III (crossed `item × run`) and exact unbalanced two-stage nested ANOVA estimators with orthogonal Satterthwaite df, REML-analog MS simulation in Tab 2 matching Tab 4 REML behavior, and **Burdick–Graybill Modified Large Sample (MLS)** precision comparability checks across both planning and evaluation.
+  - Standardized planning on balanced paired designs and expanded the `pytest` suite to 43 tests.
+
+### Fixed
+- **Three-Way SNIS ESS Collapse & Precision Power Bias (`src/power_analysis.py`):** Replaced naive prior proposals with conditional shifted truncated-`InverseGamma` + defensive $\text{Half-}t_4$ mixture proposals, added targeted `q_draws = 2048` retries for low-ESS trials, and surfaced low median-ESS warnings.
+- **Prior Sensitivity Regimes (`src/evaluation/bayesian_lmm.py`):** Clarified sensitivity scenarios into Baseline, Wider/Skeptical (less zero-shrinkage / weak run prior), and Narrower (stronger zero-shrinkage).
+
+### Removed
+- **Removed `"Mix: Pool Uploaded Data + Manual"` (`"pooled"` source kind):** Removed mixed data + manual pooling across UI and models with no backwards compatibility; `pool_variance_components` now rejects `df_is_synthetic=True` and is reserved strictly for data-to-data multi-site combining.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

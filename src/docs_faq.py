@@ -62,7 +62,7 @@ This is the single most common method transfer situation: the sending lab has mo
 Receiving labs typically experience slightly higher initial variability due to new operators, unfamiliar instruments, fresh column lots, or environmental differences. Planning at `1.00×` leaves zero buffer if Site B is even modestly noisier than Site A—and if you also enable the **Precision Comparability Check**, planning at `1.15×–1.20×` gives you a realistic view of whether your run count can actually pass the SD-ratio limit.
 
 **What to check next:**
-- Because **Copy from Site A** defaults to **weakly informative priors** (`Half-t_4`), receiving-site transfer data drives the final qualification verdict rather than borrowing Site A's precision history.
+- Because **Copy from Site A** defaults to **weakly informative priors** (`Half-t_7`), receiving-site transfer data drives the final qualification verdict rather than borrowing Site A's precision history.
 - Check the **Operating Characteristic Curve (Power vs. True Bias)**: verify that your design still retains reasonable power (e.g., $\\ge 75\\%$) even if the receiving site has a small realistic offset such as **20%–30% of $\\Delta$**, rather than only working at an idealized zero bias.
             """
         )
@@ -85,7 +85,7 @@ Many method validation reports summarize precision with a single number—for ex
 - **Overestimating the Between-Run share (e.g., setting `80%` when true share is `20%`):** The planner shifts effort toward *more runs* and *fewer replicates per run* (e.g., 4 runs × 1 replicate instead of 2 runs × 2 replicates). Notice this asymmetry: **spreading the same total measurements across more runs is almost always statistically safer** (it protects against run drift AND still reduces repeatability noise by the same total $N$!), costing only scheduling effort rather than statistical validity.
 
 **Practical rule of thumb:**  
-Start with **`50%` Between-Run Share** (a balanced split between run and repeatability variance), then run a quick check at **`70%`**. Choose a design (usually $\\ge 3$ runs) that hits your target power under both settings.
+Start with **`50%` Between-Run Share** (a balanced split between run and repeatability variance), then run a quick check at **`70%`**. Choose a design (usually $\\ge 3$ runs) that hits your target power under both settings. Note also that `Combined Intermediate Precision` splits are marked synthetic (`df_is_synthetic=True`), so the opt-in 3-way historical `InverseGamma` between-run prior is automatically disabled for those sites (they safely fall back to the weakly informative `Half-t_7` prior).
             """
         )
 

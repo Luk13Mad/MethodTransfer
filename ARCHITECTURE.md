@@ -19,7 +19,7 @@ app.py                         (Streamlit UI shell, session-state orchestration,
  ├── src/data_ingestion.py     (CSV/Excel loading, scale transforms, ANOVA variance estimation, pooling)
  └── src/evaluation/           (Step 2 evaluators consuming TransferPlan + completed run-sheet)
       ├── interface.py         (Abstract MethodTransferEvaluator, ComparisonOutcome, EvaluationResult)
-      ├── tost.py              (2-way Hierarchical REML LMM + Satterthwaite df + TOST + F-test)
+      ├── tost.py              (2-way Hierarchical REML LMM + Satterthwaite df + TOST + MLS precision)
       ├── bayesian_lmm.py      (3-way PyMC NUTS + ArviZ LMM + PPC + Prior Sensitivity)
       └── reporting.py         (Run-sheet Excel/CSV loader, demo simulator, Markdown report export)
            └── src/models.py   (Pure dataclasses + JSON serialization — leaf dependency, stdlib only)
@@ -32,6 +32,7 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 | Responsibility | Canonical Location | Rule for Agents |
 |---|---|---|
 | Domain schemas & JSON persistence | `src/models.py` (`TransferPlan`, `DesignSpec`, `EquivalenceCriteria`, `SiteUncertainty`) | Single source of truth for plan/design dataclasses and JSON persistence. |
+| Within-site SD prior scale | `src/models.py` (`compute_within_prior_scale`) | Keeps Tab 2 SNIS and Tab 4 PyMC synchronized on the physical scale `2.5 * max(IP_sd, si_sd)` decoupled from margin $\Delta$. |
 | Scale conversions (`%CV ↔ log_sd`, `% margin ↔ log bounds`) | `src/data_ingestion.py` (`cv_to_log_sd`, `log_sd_to_cv`, `pct_margin_to_log_bounds`) | Never reimplement $\sqrt{\ln(1+\text{CV}^2)}$ or ratio-to-log formulas elsewhere. |
 | Data-to-data variance pooling (df-weighted SS) | `src/data_ingestion.py` (`pool_variance_components`) | Used for combining independent uploaded data variance components; rejects `df_is_synthetic=True`. |
 | Balanced paired contrast variance | `_pairwise_contrast_variance_batch` in `src/power_analysis.py` | Exact closed-form balanced paired contrast variance. |
@@ -81,7 +82,7 @@ app.py                         (Streamlit UI shell, session-state orchestration,
 ## 5. Verification Commands
 
 ```bash
-.venv/bin/pytest -v                               # Full suite (25 tests, incl. PyMC NUTS & AppTest)
+.venv/bin/pytest -v                               # Full suite (43 tests, incl. PyMC NUTS & AppTest)
 .venv/bin/pytest tests/test_app_smoke.py -k "not tab4" -v   # Fast UI-only smoke test (~3.5s)
 .venv/bin/streamlit run app.py                    # Launch local app
 ```
