@@ -624,6 +624,14 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                 warnings=warnings,
             )
 
+        effective_pooled_resid = bool(self.pooled_residual_variance)
+        if self.pooled_residual_variance and c.include_precision_check:
+            effective_pooled_resid = False
+            warnings.append(
+                "Note: Pooled residual SD was overridden to per-site (heteroscedastic) residuals "
+                "because certifying precision comparability requires unconstrained site-specific "
+                "repeatability SDs (sharing one residual SD biases SD ratios toward 1.0)."
+            )
         margin_hw = 0.5 * (c.upper_margin - c.lower_margin)
         within_scale_base = compute_within_prior_scale(
             plan.sites.values(), plan.shared_uncertainty, margin_hw
@@ -641,7 +649,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             sd_prior_scale_multiplier=self.sd_prior_scale_multiplier,
             within_prior_scale_base=within_scale_base,
             run_prior_sensitivity_mode=self.run_prior_sensitivity_mode,
-            pooled_residual_variance=self.pooled_residual_variance,
+            pooled_residual_variance=effective_pooled_resid,
             n_chains=self.n_chains,
             n_warmup=self.n_warmup,
             n_draws=self.n_draws,
@@ -690,11 +698,6 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             )
         if prior_dom_prec_block:
             warnings.extend(fit["prior_dominant_prec_warnings"])
-        if self.pooled_residual_variance and c.include_precision_check:
-            warnings.append(
-                "Note: Pooled residual SD constrains within-run repeatability to be equal across sites; "
-                "use heteroscedastic residuals for an unconstrained precision ratio check."
-            )
 
         idata = fit["idata"]
         n_divergences = int(np.asarray(idata.sample_stats["diverging"].values).sum())
@@ -725,6 +728,10 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
         prec_threshold = 1.0 - c.precision_alpha
 
         joint_in_rope_mask: np.ndarray | None = None
+        if c.bayesian_equivalence_rule == "two_one_sided":
+            decision_interval_label = f"{100.0 * (2.0 * c.rope_prob_threshold - 1.0):.0f}% ETI"
+        else:
+            decision_interval_label = f"{self.hdi_prob:.0%} HDI"
 
         for label, var_name, ratio_var in contrast_specs:
             ch_arr = np.asarray(idata.posterior[var_name].values, dtype=float)
@@ -732,21 +739,29 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             mean_est = float(np.mean(flat))
             sd_post = float(np.std(flat, ddof=1))
 
-            hdi_bounds = np.asarray(az.hdi(flat, prob=self.hdi_prob), dtype=float).reshape(-1)
-            hdi_lo, hdi_hi = float(hdi_bounds[0]), float(hdi_bounds[1])
-
             in_rope = (flat > c.lower_margin) & (flat < c.upper_margin)
             joint_in_rope_mask = in_rope if joint_in_rope_mask is None else (joint_in_rope_mask & in_rope)
             p_gt_l = float(np.mean(flat > c.lower_margin))
             p_lt_u = float(np.mean(flat < c.upper_margin))
             if c.bayesian_equivalence_rule == "two_one_sided":
+                # Align interval exactly with min(P(delta > L), P(delta < U)) >= rope_prob_threshold
+                # (equal-tailed credible interval: e.g. 90% ETI for threshold = 0.95).
+                tail = max(min(1.0 - c.rope_prob_threshold, 0.5), 0.0)
+                q_lo, q_hi = np.quantile(flat, [tail, 1.0 - tail])
+                hdi_lo, hdi_hi = float(q_lo), float(q_hi)
                 equiv_prob = min(p_gt_l, p_lt_u)
                 metric_lbl = "min(P(δ > L), P(δ < U))"
             else:
+                hdi_bounds = np.asarray(az.hdi(flat, prob=self.hdi_prob), dtype=float).reshape(-1)
+                hdi_lo, hdi_hi = float(hdi_bounds[0]), float(hdi_bounds[1])
                 equiv_prob = float(np.mean(in_rope))
                 metric_lbl = "P(δ in ROPE | data)"
             passed_mean = bool(equiv_prob >= c.rope_prob_threshold)
-            if passed_mean and (hdi_lo < c.lower_margin or hdi_hi > c.upper_margin):
+            if (
+                c.bayesian_equivalence_rule == "joint_rope"
+                and passed_mean
+                and (hdi_lo < c.lower_margin or hdi_hi > c.upper_margin)
+            ):
                 warnings.append(
                     f"Note ({label}): {metric_lbl} = {equiv_prob:.2%} met the {c.rope_prob_threshold:.0%} "
                     f"threshold while the two-sided {self.hdi_prob:.0%} HDI slightly extends past a margin "
@@ -822,7 +837,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
             vc_medians[disp_name] = float(np.median(arr))
             vc_hdis[disp_name] = (float(hdi_v[0]), float(hdi_v[1]))
 
-        if self.pooled_residual_variance:
+        if effective_pooled_resid:
             r_flat = np.asarray(idata.posterior["rep_sd_pooled"].values, dtype=float).reshape(-1)
             r_hdi = np.asarray(az.hdi(r_flat, prob=self.hdi_prob), dtype=float).reshape(-1)
             vc_medians["rep_sd (pooled)"] = float(np.median(r_flat))
@@ -881,7 +896,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                 "backend": f"PyMC {pm.__version__} (NUTS / NUMBA) + ArviZ {az.__version__}",
                 "likelihood": "Student-t (robust)" if self.robust_likelihood else "Normal",
                 "residual_variance_model": (
-                    "Pooled (homoscedastic)" if self.pooled_residual_variance else "Per-site (heteroscedastic)"
+                    "Pooled (homoscedastic)" if effective_pooled_resid else "Per-site (heteroscedastic)"
                 ),
                 "n_chains": self.n_chains,
                 "n_warmup": self.n_warmup,
@@ -890,6 +905,7 @@ class ThreeWayBayesianLMMEvaluator(MethodTransferEvaluator):
                 "target_accept": self.target_accept,
                 "divergences": n_divergences,
                 "hdi_prob": f"{self.hdi_prob:.0%}",
+                "decision_interval": decision_interval_label,
                 "max_r_hat": max_rhat,
                 "min_ess": min_ess_bulk,
                 "min_ess_tail": min_ess_tail,

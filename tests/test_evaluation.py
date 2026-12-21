@@ -579,11 +579,39 @@ def test_three_way_pymc_physical_prior_and_equivalence_rules():
     res_tos = ev_fast.evaluate(plan_tos, df_sim)
     assert math.isclose(res_tos.diagnostics["within_prior_scale"], expected_scale, rel_tol=1e-9)
     assert res_tos.diagnostics["bayesian_equivalence_rule"] == "two_one_sided"
+    assert res_tos.diagnostics["decision_interval"] == "90% ETI"
     assert res_tos.comparisons[0].metric_label == "min(P(δ > L), P(δ < U))"
+    c0 = res_tos.comparisons[0]
+    draws_0 = np.asarray(res_tos.posterior_draws[c0.comparison], dtype=float)
+    q_lo, q_hi = np.quantile(draws_0, [0.05, 0.95])
+    assert math.isclose(c0.lower_bound, float(q_lo), rel_tol=1e-9)
+    assert math.isclose(c0.upper_bound, float(q_hi), rel_tol=1e-9)
+    assert c0.passed_mean == bool(c0.lower_bound >= c0.equivalence_lower and c0.upper_bound <= c0.equivalence_upper)
 
     plan_rope = TransferPlan.from_json(plan_tos.to_json())
     plan_rope.criteria.bayesian_equivalence_rule = "joint_rope"
     res_rope = ev_fast.evaluate(plan_rope, df_sim)
     assert res_rope.diagnostics["bayesian_equivalence_rule"] == "joint_rope"
+    assert res_rope.diagnostics["decision_interval"] == "90% HDI"
     assert res_rope.comparisons[0].metric_label == "P(δ in ROPE | data)"
     assert res_tos.comparisons[0].p_value_or_rope_prob >= res_rope.comparisons[0].p_value_or_rope_prob - 1e-12
+
+
+def test_three_way_pooled_residuals_overridden_for_precision_check():
+    """When precision check is enabled, pooled residuals are overridden to heteroscedastic per-site SDs."""
+    plan_3p = _make_plan("three_way", scale="absolute", include_precision=True)
+    df_3p = simulate_completed_experiment(plan_3p, true_bias_b=0.0, true_bias_c=0.0, seed=404)
+    ev = ThreeWayBayesianLMMEvaluator(
+        n_chains=2,
+        n_warmup=150,
+        n_draws=150,
+        pooled_residual_variance=True,
+        run_ppc=False,
+    )
+    res = ev.evaluate(plan_3p, df_3p)
+    assert res.diagnostics["residual_variance_model"] == "Per-site (heteroscedastic)"
+    assert "rep_sd (pooled)" not in res.variance_components
+    assert "rep_sd (Site A)" in res.variance_components
+    assert "rep_sd (Site B)" in res.variance_components
+    assert "rep_sd (Site C)" in res.variance_components
+    assert any("overridden to per-site (heteroscedastic)" in w for w in res.warnings)
